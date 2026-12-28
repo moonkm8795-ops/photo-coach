@@ -8,7 +8,8 @@ const state = {
   mode: 'auto', scene: 'land', candidate: null, since: 0,
   att: { elev: null, roll: null, nadir: null }, quarter: 0,
   objects: [], labels: [], pose: null, sym: null, lead: null, seenLead: null, vertical: 0, skyDetail: 0,
-  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, front: false, running: false,
+  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, front: false,
+  zoom: 1, digital: 1, native: null, // zoom=전체 배율, digital=그중 화면을 잘라 키운 몫 running: false,
 };
 const ai = { pose: null, objects: null, scene: null };
 let stream = null, photo = null;
@@ -65,7 +66,73 @@ async function openCamera() {
   });
   video.srcObject = stream;
   await video.play();
+  setupZoom();
 }
+
+// ---------- 줌: 카메라가 지원하는 만큼은 카메라로, 나머지는 화면을 잘라서 ----------
+function setupZoom() {
+  const track = stream.getVideoTracks()[0], cap = track.getCapabilities?.().zoom, base = track.getSettings?.().zoom;
+  state.native = cap && base && cap.max > cap.min ? { track, base, min: cap.min / base, max: cap.max / base, now: 1, want: 1, busy: false } : null;
+  state.zoom = state.digital = 1;
+  const set = [1, 2, 3];
+  if (zoomRange().min <= 0.6) set.unshift(0.5);
+  $('zooms').replaceChildren(...set.map((z) => Object.assign(document.createElement('button'), { value: z, onclick: () => setZoom(z) })));
+  showZoom();
+}
+const zoomRange = () => ({ min: Math.max(0.5, Math.min(1, state.native?.min ?? 1)), max: 5 });
+
+function setZoom(z) {
+  const { min, max } = zoomRange(), n = state.native;
+  z = Math.min(max, Math.max(min, z));
+  // 이미 찾은 위치를 새 배율로 옮겨 틀이 끊기지 않게 한다.
+  const r = z / state.zoom, m = (v) => 0.5 + (v - 0.5) * r;
+  state.pose = state.pose?.map((p) => ({ ...p, x: m(p.x), y: m(p.y) })) ?? null;
+  state.objects = state.objects.map((o) => ({ ...o, x: m(o.x), y: m(o.y), w: o.w * r, h: o.h * r }));
+  crop = null; eased = {};
+  state.zoom = z;
+  if (n) { n.want = Math.min(n.max, Math.max(n.min, z)); pushNative(n); }
+  state.digital = Math.max(1, z / (n?.now ?? 1));
+  showZoom();
+}
+async function pushNative(n) {
+  if (n.busy) return;
+  n.busy = true;
+  while (n.now !== n.want && state.native === n) {
+    const want = n.want;
+    try { await n.track.applyConstraints({ advanced: [{ zoom: want * n.base }] }); n.now = want; }
+    catch (e) { console.info('카메라 줌 불가', e.message); state.native = null; n.now = 1; }
+    if (state.native !== n) { if (state.zoom < 1) state.zoom = 1; }
+    state.digital = Math.max(1, state.zoom / n.now);
+    showZoom();
+  }
+  n.busy = false;
+}
+function showZoom() {
+  video.style.transform = `scale(${state.front ? -state.digital : state.digital},${state.digital})`;
+  const bs = [...$('zooms').children], z = state.zoom;
+  const near = bs.reduce((a, b) => (Math.abs(Math.log(b.value / z)) < Math.abs(Math.log(a.value / z)) ? b : a));
+  for (const b of bs) {
+    b.setAttribute('aria-pressed', b === near);
+    b.textContent = `${b === near ? Math.round(z * 10) / 10 : b.value}×`;
+  }
+}
+
+// 두 손가락으로 벌리고 오므리기
+const fingers = new Map();
+let pinch = null;
+const spread = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+stage.addEventListener('pointerdown', (e) => {
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  pinch = fingers.size === 2 ? { d: Math.max(20, spread()), z: state.zoom } : null;
+});
+addEventListener('pointermove', (e) => {
+  if (!fingers.has(e.pointerId)) return;
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch && fingers.size === 2) setZoom((pinch.z * spread()) / pinch.d);
+});
+for (const t of ['pointerup', 'pointercancel']) addEventListener(t, (e) => { fingers.delete(e.pointerId); pinch = null; });
+addEventListener('gesturestart', (e) => e.preventDefault());
+$('zoomTip').onclick = () => { if (state.tip?.zoom) { setZoom(state.tip.zoom); state.tip = null; state.tipAt = 0; } };
 
 async function loadAI() {
   try {
@@ -150,7 +217,7 @@ const residualRoll = () => {
 function nadirOnScreen(tall) {
   const n = state.att.nadir;
   if (!n) return null;
-  const a = (state.quarter * Math.PI) / 2, t = (d) => 2 * Math.tan((d * Math.PI) / 360);
+  const a = (state.quarter * Math.PI) / 2, t = (d) => (2 * Math.tan((d * Math.PI) / 360)) / state.zoom;
   return { x: (n.x * Math.cos(a) - n.y * Math.sin(a)) / t(tall ? 51 : 65), y: (n.x * Math.sin(a) + n.y * Math.cos(a)) / t(tall ? 65 : 51) };
 }
 
@@ -172,14 +239,15 @@ video.addEventListener('resize', layout);
 // 원본(영상·사진)을 똑바로 세워 캔버스에 그린다.
 // 셀카는 화면처럼 거울로 뒤집어 그린다. 저장할 때(save)는 아이폰 기본 카메라처럼 뒤집지 않는다.
 function drawUpright(ctx, src, sw, sh, scale, save = false) {
-  const side = state.quarter % 2 !== 0, w = Math.round(sw * scale), h = Math.round(sh * scale);
+  const d = state.digital, cw = sw / d, ch = sh / d; // 줌한 만큼 가운데만 쓴다
+  const side = state.quarter % 2 !== 0, w = Math.round(cw * scale), h = Math.round(ch * scale);
   const c = ctx.canvas, W = side ? h : w, H = side ? w : h;
   if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   ctx.setTransform(1, 0, 0, 1, W / 2, H / 2);
   if (state.front && save) ctx.scale(-1, 1);
   ctx.rotate((state.quarter * Math.PI) / 2);
   if (state.front) ctx.scale(-1, 1);
-  ctx.drawImage(src, -w / 2, -h / 2, w, h);
+  ctx.drawImage(src, (sw - cw) / 2, (sh - ch) / 2, cw, ch, -w / 2, -h / 2, w, h);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
@@ -191,7 +259,7 @@ let lastTs = 0;
 
 function analyze(now) {
   const vw = video.videoWidth, vh = video.videoHeight;
-  drawUpright(work, video, vw, vh, 512 / Math.max(vw, vh));
+  drawUpright(work, video, vw, vh, (512 * state.digital) / Math.max(vw, vh));
   const cv = work.canvas, W = cv.width, H = cv.height;
   const ts = (lastTs = Math.max(lastTs + 1, Math.round(now)));
   const scene = currentScene();
@@ -273,11 +341,14 @@ function guide(now) {
   const scene = currentScene(), tall = work.canvas.height >= work.canvas.width;
   const r = coach({
     scene, objects: state.objects, pose: state.pose, sym: state.sym, lead: state.lead, skyDetail: state.skyDetail,
-    elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: tall ? 65 : 51, selfie: state.front, prev: state.tip?.id, memo: state.memo,
+    elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: (360 / Math.PI) * Math.atan(Math.tan(((tall ? 65 : 51) * Math.PI) / 360) / state.zoom),
+    zoom: state.zoom, zoomMin: zoomRange().min, zoomMax: 3, selfie: state.front, prev: state.tip?.id, memo: state.memo,
   });
   state.memo = r.memo;
   // 안내는 최소 0.5초 유지, 초록불은 0.3초 이상 맞아야 켠다.
-  const same = r.tip?.id === state.tip?.id;
+  const same = r.tip?.id === state.tip?.id && !r.tip?.zoom === !state.tip?.zoom;
+  // 추천 배율은 0.2배 넘게 달라질 때만 바꿔 버튼 숫자가 떨리지 않게 한다.
+  if (same && r.tip?.zoom && Math.abs(r.tip.zoom - state.tip.zoom) < 0.25) r.tip.zoom = state.tip.zoom;
   if (same) state.tip = r.tip;
   else if (now - state.tipAt > 500) { state.tip = r.tip; state.tipAt = now; }
   if (!r.ok) state.okSince = 0; else if (!state.okSince) state.okSince = now;
@@ -291,6 +362,9 @@ function guide(now) {
   $('tip').className = ok ? 'ok' : '';
   const text = ok ? '지금 찍으세요' : tip?.text ?? '';
   if ($('tipText').textContent !== text) $('tipText').textContent = text;
+  const z = ok ? null : tip?.zoom;
+  $('zoomTip').hidden = !z;
+  if (z) { const t = `${z}×로 ${z > state.zoom ? '줌인' : '줌아웃'}`; if ($('zoomTip').textContent !== t) $('zoomTip').textContent = t; }
   $('note').hidden = !r.note; $('note').textContent = r.note ?? '';
   view.classList.toggle('ok', ok); $('shot').classList.toggle('ok', ok);
   for (const b of $('scenes').children) b.classList.toggle('found', state.mode === 'auto' && Boolean(ai.scene) && b.dataset.s === scene);
@@ -385,6 +459,15 @@ function draw() {
     if (active === 'dot') { pen('dot', NOW, 0.7, [3, 2]); arrow(x, y, W / 2, H / 2); }
     pen('dot', NOW, 0.9); c.beginPath(); c.arc(x, y, u * 3.5, 0, 7); c.fill();
   }
+  // 줌 지시선: 줌인하면 화면에 남을 범위, 줌아웃이면 바깥으로 벌어지는 귀퉁이 화살표
+  const z = r.ok ? 0 : state.tip?.zoom / state.zoom;
+  if (z > 1.05) {
+    c.globalAlpha = 1; c.strokeStyle = OK; c.lineWidth = u * 0.9; c.setLineDash([u * 3, u * 2]);
+    c.strokeRect((W - W / z) / 2, (H - H / z) / 2, W / z, H / z);
+  } else if (z && z < 0.95) {
+    c.globalAlpha = 1; c.strokeStyle = OK; c.lineWidth = u * 1.1; c.setLineDash([]);
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) arrow(W * (0.5 + sx * 0.34), H * (0.5 + sy * 0.34), W * (0.5 + sx * 0.45), H * (0.5 + sy * 0.45));
+  }
   if (g.frame) {
     const now = ease('frame.now', g.frame.now), goal = ease('frame.goal', g.frame.goal);
     const cx = (b) => (b.x + b.w / 2) * W, cy = (b) => (b.y + b.h / 2) * H;
@@ -403,7 +486,8 @@ const limit = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() =
 async function takeStill() {
   const vw = video.videoWidth, vh = video.videoHeight;
   // 지원하는 기기에서는 더 선명한 정지 사진을 쓰고, 화면과 비율이 다르면 영상 장면을 쓴다.
-  if (globalThis.ImageCapture) {
+  // 카메라 줌이 걸려 있으면 정지 사진에 줌이 빠질 수 있어 영상 장면을 쓴다.
+  if (globalThis.ImageCapture && (state.native?.now ?? 1) === 1) {
     try {
       const blob = await limit(new ImageCapture(stream.getVideoTracks()[0]).takePhoto(), 2500);
       const img = await createImageBitmap(blob);
@@ -418,7 +502,7 @@ $('shot').onclick = async () => {
   try {
     const [src, w, h] = await takeStill();
     const ctx = document.createElement('canvas').getContext('2d');
-    drawUpright(ctx, src, w, h, Math.min(1, Math.sqrt(16e6 / (w * h))), true); // 아이폰 캔버스 한도
+    drawUpright(ctx, src, w, h, Math.min(1, Math.sqrt((16e6 * state.digital ** 2) / (w * h))), true); // 아이폰 캔버스 한도
     const blob = await new Promise((r) => ctx.canvas.toBlob(r, 'image/jpeg', 0.95));
     if (!blob) throw new Error('no image');
     const d = new Date(), p = (n) => String(n).padStart(2, '0');
@@ -454,7 +538,6 @@ $('flip').onclick = async () => {
     console.error(e);
     await turn().catch(console.error); // 전면 카메라가 안 켜지면 원래 카메라로
   }
-  view.classList.toggle('front', state.front);
   $('flip').setAttribute('aria-label', state.front ? '뒤쪽 카메라로 전환' : '셀카 카메라로 전환');
   Object.assign(state, { objects: [], labels: [], pose: null, sym: null, lead: null, seenLead: null, tip: null, tipAt: 0, okSince: 0, result: null, memo: {}, candidate: null, att: { elev: null, roll: null, nadir: null } });
   crop = null; eased = {};

@@ -150,11 +150,12 @@ const pick = (v, list, before) => {
 const FIT = '노란 틀을 흰 틀에 겹치세요', LINE = '노란 선을 흰 선에 겹치세요';
 
 /** 반환: guides(그릴 것들), tip(지금 할 일 하나: {id, guide, text}), ok, memo(다음 호출에 넘길 값) */
-export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, lead = null, vfov = 60, skyDetail = 0, selfie = false, prev = null, memo = {} }) {
+export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, lead = null, vfov = 60, skyDetail = 0, selfie = false, zoom = 1, zoomMin = 1, zoomMax = 1, prev = null, memo = {} }) {
   const tips = [], guides = {}, next = {};
   let note = '';
   const over = (id, err, tol) => Math.abs(err) > (prev === id ? tol * 0.6 : tol);
-  const add = (id, guide, text) => { tips.push({ id, guide, text }); };
+  // zoom을 주면 그 배율을 한 번에 적용하는 버튼이 뜬다.
+  const add = (id, guide, text, zoom) => { tips.push({ id, guide, text, zoom }); };
   // 높이각 a인 가로선이 지금 화면 어디에 보이는지 (0=위, 1=아래)
   const lineY = (a) => clamp(0.5 + Math.tan(rad(clamp(elev - a, -70, 70))) / (2 * Math.tan(rad(vfov / 2))), 0.04, 0.96);
 
@@ -163,11 +164,20 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     guides.line ??= { now: 0.5, goal: 0.5 };
     add('level', 'line', LINE);
   };
-  const fit = (now, goal, tolX, tolY, tolSize = 0.12) => {
+  const fit = (now, goal, tolX, tolY, tolSize = 0.12, walk = false) => {
     guides.frame = { now, goal };
     const k = Math.log(goal.h / now.h), dx = goal.x + goal.w / 2 - now.x - now.w / 2, dy = goal.y + goal.h / 2 - now.y - now.h / 2;
-    if (over('size', k, tolSize)) add('size', 'frame', k > 0 ? '흰 틀에 꽉 차게 다가가세요' : '흰 틀에 들어오게 물러나세요');
-    if (over('move', dx, tolX) || over('move', dy, tolY)) add('move', 'frame', FIT);
+    const size = () => {
+      if (!over('size', k, tolSize)) return;
+      const z = Math.round(clamp(zoom * Math.exp(k), zoomMin, zoomMax) * 10) / 10;
+      // 배율만으로 거의 맞출 수 있으면 줌을, 아니면 걸음을 권한다.
+      if (!walk && Math.abs(Math.log(z / zoom)) > 0.08 && Math.abs(Math.log(zoom * Math.exp(k) / z)) < tolSize) add('size', 'frame', k > 0 ? '줌인해서 크기를 맞추세요' : '줌아웃해서 크기를 맞추세요', z);
+      else add('size', 'frame', k > 0 ? '흰 틀에 꽉 차게 다가가세요' : '흰 틀에 들어오게 물러나세요');
+    };
+    const move = () => { if (over('move', dx, tolX) || over('move', dy, tolY)) add('move', 'frame', FIT); };
+    // 크기 먼저, 위치 다음. 단, 줌인하면 피사체가 화면 밖으로 밀려날 때는 위치부터.
+    const reach = Math.max(0.5 - now.x, now.x + now.w - 0.5, 0.5 - now.y, now.y + now.h - 0.5);
+    if (k > 0 && reach * Math.exp(k) > 0.52) { move(); size(); } else { size(); move(); }
   };
   const at = (b, cx, cy, k = 1) => ({ x: cx - (b.w * k) / 2, y: cy - (b.h * k) / 2, w: b.w * k, h: b.h * k });
 
@@ -243,6 +253,8 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
       // 발을 사진 아래쪽에 가깝게 두면 다리가 길어 보인다.
       return fit(now, at(now, cx, Math.max(h / 2 + 0.04, 0.94 - h / 2), k), 0.07, 0.07);
     }
+    // 넓은 렌즈를 얼굴 가까이 대면 코와 얼굴이 부풀어 보인다. 줌을 쓰고 그만큼 물러나게 한다.
+    if (!selfie && zoom < 1.4 && zoomMax >= 2 && face > (prev === 'close' ? 0.085 : 0.1)) add('close', 'frame', '얼굴이 부풀어 보여요. 2배 줌 후 물러나세요', 2);
     // 상반신·얼굴은 머리와 어깨를 틀로 삼는다.
     const wide = Math.max(Math.abs(pose[11].x - pose[12].x), face * 3), h = Math.max(shoulder.y - top, face * 3);
     const now = { x: eye.x - wide / 2, y: top, w: wide, h };
@@ -253,7 +265,13 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
       const k = 1.2, ex = goal.x + wide / 2, ey = goal.y + eye.y - top;
       Object.assign(goal, { x: ex - (wide * k) / 2, y: ey - (eye.y - top) * k, w: wide * k, h: h * k });
     }
-    fit(now, goal, 0.07, 0.07);
+    // 머리와 어깨가 화면에 다 안 들어오면 줄인다. 줌을 풀면 다시 왜곡되므로 걸음으로 맞춘다.
+    const huge = h > (prev === 'size' ? 0.72 : 0.82) || wide > 1.05;
+    if (huge) {
+      const k = Math.min(0.68 / h, 0.9 / wide);
+      Object.assign(goal, { x: 0.5 - (wide * k) / 2, y: 1 / 3 - (eye.y - top) * k, w: wide * k, h: h * k });
+    }
+    fit(now, goal, 0.07, 0.07, 0.12, huge);
   }
 
   function food() {
@@ -309,7 +327,9 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
       const x = (next.x = pick(subj.x + subj.w / 2, THIRDS, memo.x));
       const now = { x: subj.x, y: subj.y, w: subj.w, h: subj.h };
       note = '3분할 구도';
-      fit(now, at(now, x, subj.y + subj.h / 2), 0.06, 1);
+      // 배경 속 인물이 너무 작으면 알아볼 만큼 키운다.
+      const k = subj.name === 'person' && subj.h < (prev === 'size' ? 0.24 : 0.2) ? Math.min(0.28 / subj.h, 3) : 1;
+      fit(now, at(now, x, subj.y + subj.h / 2, k), 0.06, 1);
     }
     // 지평선은 렌즈 각도로 계산한다. 하늘이 밋밋하면 땅을, 볼거리가 있으면 하늘을 더 담는다.
     if (elev !== null && Math.abs(elev) < 28) {
