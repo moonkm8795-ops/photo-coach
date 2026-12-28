@@ -1,4 +1,4 @@
-import { attitude, classify, coach, symmetry, verticality } from './coach.js';
+import { attitude, classify, coach, people, symmetry, vanishing, verticality } from './coach.js';
 
 const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const $ = (id) => document.getElementById(id);
@@ -7,36 +7,55 @@ const video = $('video'), over = $('over'), view = $('view'), stage = $('stage')
 const state = {
   mode: 'auto', scene: 'land', candidate: null, since: 0,
   att: { elev: null, roll: null, nadir: null }, quarter: 0,
-  objects: [], labels: [], pose: null, sym: null, vertical: 0, skyDetail: 0,
+  objects: [], labels: [], pose: null, sym: null, lead: null, seenLead: null, vertical: 0, skyDetail: 0,
   tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, running: false,
 };
 const ai = { pose: null, objects: null, scene: null };
 let stream = null, photo = null;
 
 // ---------- 시작 ----------
-$('start').onclick = async () => {
+// 앱을 열면 바로 카메라를 켠다. 실패했을 때만 안내와 버튼을 보여 준다.
+async function start() {
   $('err').textContent = '';
-  // 아이폰은 버튼을 누른 순간에만 동작 센서 허락을 물을 수 있어 카메라보다 먼저 요청한다.
-  const motion = globalThis.DeviceOrientationEvent?.requestPermission;
-  const asked = motion ? motion.call(DeviceOrientationEvent).catch(() => 'denied') : 'granted';
   try {
     if (!navigator.mediaDevices) throw new Error('insecure');
-    if ((await asked) === 'granted') addEventListener('deviceorientation', onOrientation);
     await openCamera();
   } catch (e) {
+    $('intro').hidden = false; $('cam').hidden = true;
     $('err').textContent =
-      e.name === 'NotAllowedError' ? '카메라 사용이 막혀 있어요. 아이폰 설정 > 앱 > Safari > 카메라에서 허용한 뒤 다시 눌러 주세요.'
+      e.name === 'NotAllowedError' ? '카메라가 허용되지 않았어요. 버튼을 다시 누르고 허용해 주세요. 계속 안 되면 아이폰 설정 > 앱 > Safari > 카메라에서 허용으로 바꿔 주세요.'
       : e.message === 'insecure' ? '카메라는 https 주소에서만 켜져요.'
       : `카메라를 켜지 못했어요. 다른 앱이 카메라를 쓰고 있는지 확인해 주세요. (${e.name})`;
     return;
   }
   $('intro').hidden = true; $('cam').hidden = false;
   layout();
+  if (state.running) return;
   state.running = true;
   requestAnimationFrame(draw);
   think();
   loadAI();
-};
+}
+$('start').onclick = start;
+
+// 아이폰은 화면을 누른 순간에만 동작 센서 허락을 물을 수 있다.
+// 먼저 조용히 시도하고, 안 되면 다음 터치(촬영 버튼 포함) 때 한 번 요청한다.
+let motionOn = false;
+async function enableMotion() {
+  const ask = globalThis.DeviceOrientationEvent?.requestPermission;
+  let r = 'granted';
+  if (ask) try { r = await ask.call(DeviceOrientationEvent); } catch { r = 'needs-tap'; }
+  if (r === 'granted' && !motionOn) { motionOn = true; addEventListener('deviceorientation', onOrientation); }
+  if (r === 'needs-tap') addEventListener('click', enableMotion, { once: true, capture: true });
+  motionState = r;
+  showStatus();
+}
+let motionState = 'granted', aiState = '';
+function showStatus() {
+  $('status').textContent = aiState
+    || (motionState === 'needs-tap' ? '화면을 한 번 누르면 수평 안내가 켜져요'
+      : motionState === 'denied' ? '동작 센서가 꺼져 있어 수평·각도 안내는 빠져요' : '');
+}
 
 async function openCamera() {
   stream?.getTracks().forEach((t) => t.stop());
@@ -50,19 +69,53 @@ async function openCamera() {
 
 async function loadAI() {
   try {
-    $('status').textContent = 'AI 준비 중…';
+    aiState = 'AI 준비 중…'; showStatus();
     const v = await import(`${CDN}/vision_bundle.mjs`);
     const files = await v.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
     const opt = (model, more) => ({ baseOptions: { modelAssetPath: `models/${model}`, delegate: 'CPU' }, runningMode: 'VIDEO', ...more });
-    ai.pose = await v.PoseLandmarker.createFromOptions(files, opt('pose.task', { numPoses: 1 }));
-    ai.objects = await v.ObjectDetector.createFromOptions(files, opt('objects.tflite', { scoreThreshold: 0.35, maxResults: 12 }));
+    const make = {
+      pose: (m) => v.PoseLandmarker.createFromOptions(files, opt(m, { numPoses: 1 })),
+      objects: (m) => v.ObjectDetector.createFromOptions(files, opt(m, { scoreThreshold: 0.35, maxResults: 12 })),
+    };
+    ai.pose = await make.pose('pose.task');
+    ai.objects = await make.objects('objects.tflite');
     ai.scene = await v.ImageClassifier.createFromOptions(files, opt('scene.tflite', { maxResults: 8 }));
-    $('status').textContent = state.att.elev === null ? '동작 센서가 꺼져 있어 수평·각도 안내는 빠져요' : '';
+    aiState = ''; showStatus();
+    upgrade(make);
   } catch (e) {
     console.error(e);
-    $('status').textContent = 'AI를 불러오지 못했어요. 인터넷 연결 후 다시 열어 주세요';
+    aiState = 'AI를 불러오지 못했어요. 인터넷 연결 후 다시 열어 주세요'; showStatus();
   }
 }
+
+// 가벼운 AI로 바로 시작하고, 상위 AI가 준비되면 쓴다.
+// 이 폰에서 너무 느리면 가벼운 AI로 되돌리고 다음부터는 시도하지 않는다.
+const BETTER = { pose: { file: 'pose-full.task', budget: 110 }, objects: { file: 'objects-2.tflite', budget: 280 } };
+const better = {}, cost = { pose: [], objects: [] };
+const saved = (k, v) => { try { return v === undefined ? localStorage.getItem(k) : localStorage.setItem(k, v); } catch { return null; } };
+
+async function upgrade(make) {
+  for (const k of ['pose', 'objects']) {
+    if (saved(`slow-${BETTER[k].file}`)) continue;
+    try { better[k] = await make[k](BETTER[k].file); } catch (e) { console.info('상위 AI 생략', k, e.message); }
+  }
+}
+// 사물 상위 AI는 정확하지만 느려서, 빠르게 따라갈 필요가 적은 인물·풍경에서만 쓴다.
+function detect(k, cv, ts, useBetter = true) {
+  const b = useBetter && better[k];
+  if (!b) return ai[k].detectForVideo(cv, ts);
+  const t = performance.now(), out = b.detectForVideo(cv, ts), c = cost[k];
+  c.push(performance.now() - t);
+  if (c.length > 15) c.shift();
+  // 처음 몇 번은 준비 시간이 섞이므로 15번을 채운 뒤 가운데 값으로 판단한다.
+  if (c.length === 15 && typical(k) > BETTER[k].budget) {
+    b.close(); delete better[k]; cost[k] = [];
+    saved(`slow-${BETTER[k].file}`, '1');
+    console.info('가벼운 AI로 전환', k);
+  }
+  return out;
+}
+const typical = (k) => [...cost[k]].sort((a, b) => a - b)[cost[k].length >> 1] ?? 0;
 
 document.addEventListener('visibilitychange', () => {
   if (document.hidden || !state.running) return;
@@ -138,9 +191,10 @@ function analyze(now) {
   const ts = (lastTs = Math.max(lastTs + 1, Math.round(now)));
   const scene = currentScene();
 
-  if (ai.objects && now - last.objects > (scene === 'portrait' ? 500 : 110)) {
+  const wide = scene === 'portrait' || scene === 'land';
+  if (ai.objects && now - last.objects > (scene === 'portrait' ? 600 : wide ? Math.max(110, typical('objects') * 2) : 110)) {
     last.objects = now;
-    state.objects = ai.objects.detectForVideo(cv, ts).detections.map(({ boundingBox: b, categories: [c] }) => {
+    state.objects = detect('objects', cv, ts, wide).detections.map(({ boundingBox: b, categories: [c] }) => {
       const x0 = Math.max(0, b.originX / W), y0 = Math.max(0, b.originY / H);
       return { name: c.categoryName, score: c.score, x: x0, y: y0, w: Math.min(1, (b.originX + b.width) / W) - x0, h: Math.min(1, (b.originY + b.height) / H) - y0 };
     });
@@ -149,8 +203,9 @@ function analyze(now) {
     last.scene = now;
     state.labels = (ai.scene.classifyForVideo(cv, ts).classifications[0]?.categories ?? []).map((c) => ({ name: c.categoryName, score: c.score }));
   } else if (ai.pose && scene === 'portrait') {
-    const p = ai.pose.detectForVideo(cv, ts).landmarks[0];
-    const next = p?.map((l) => ({ x: l.x, y: l.y, v: l.visibility ?? 1 })) ?? null;
+    const z = zoomOnPerson(cv);
+    const p = detect('pose', z ? z.canvas : cv, ts).landmarks[0];
+    const next = p?.map((l) => (z ? { x: z.x + l.x * z.w, y: z.y + l.y * z.h, v: l.visibility ?? 1 } : { x: l.x, y: l.y, v: l.visibility ?? 1 })) ?? null;
     state.pose = next && state.pose ? next.map((l, i) => ({ x: (l.x + state.pose[i].x) / 2, y: (l.y + state.pose[i].y) / 2, v: l.v })) : next;
   }
   if (scene !== 'portrait') state.pose = null;
@@ -164,11 +219,32 @@ function analyze(now) {
     for (let i = 0; i < g.length; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
     state.vertical = verticality(g, w, h);
     if (scene === 'arch') state.sym = symmetry(g, w, h);
+    // 유도선은 두 번 연속 비슷한 곳에서 찾았을 때만 믿는다.
+    const v = scene === 'arch' || scene === 'land' ? vanishing(g, w, h) : null, o = state.seenLead;
+    state.lead = v && o && Math.hypot(v.x - o.x, v.y - o.y) < 0.12 ? { x: (v.x + o.x) / 2, y: (v.y + o.y) / 2 } : null;
+    state.seenLead = v;
     // 위쪽 1/3에 볼거리가 얼마나 있는지
     let e = 0, n = 0;
     for (let y = 0; y < h / 3; y++) for (let x = 1; x < w; x++) { e += Math.abs(g[y * w + x] - g[y * w + x - 1]); n++; }
     state.skyDetail = Math.min(1, e / n / 8);
   }
+}
+
+// 자세 AI는 작은 사람을 놓친다. 멀리 있는 인물은 그 부분만 잘라 크게 보여 준다.
+const cropCtx = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+let crop = null;
+function zoomOnPerson(cv) {
+  const p = people(state.objects).sort((a, b) => b.w * b.h - a.w * a.h)[0];
+  if (!p || p.h > (crop ? 0.65 : 0.55)) { crop = null; return null; }
+  const W = cv.width, H = cv.height, cx = p.x + p.w / 2, cy = p.y + p.h / 2, side = Math.max(p.w * W, p.h * H) * 1.6;
+  // 자른 자리가 매번 움직이면 추적이 끊기므로, 많이 벗어났을 때만 다시 자른다.
+  const stale = !crop || Math.hypot((cx - crop.cx) * W, (cy - crop.cy) * H) > side * 0.15 || Math.abs(Math.log(side / crop.side)) > 0.25;
+  if (stale) crop = { cx, cy, side };
+  const w = crop.side / W, h = crop.side / H, x = crop.cx - w / 2, y = crop.cy - h / 2, c = cropCtx.canvas;
+  if (c.width !== 384) c.width = c.height = 384;
+  cropCtx.fillStyle = '#000'; cropCtx.fillRect(0, 0, 384, 384);
+  cropCtx.drawImage(cv, x * W, y * H, crop.side, crop.side, 0, 0, 384, 384);
+  return { canvas: c, x, y, w, h };
 }
 
 const currentScene = () => (state.mode === 'auto' ? state.scene : state.mode);
@@ -191,7 +267,7 @@ function think() {
 function guide(now) {
   const scene = currentScene(), tall = work.canvas.height >= work.canvas.width;
   const r = coach({
-    scene, objects: state.objects, pose: state.pose, sym: state.sym, skyDetail: state.skyDetail,
+    scene, objects: state.objects, pose: state.pose, sym: state.sym, lead: state.lead, skyDetail: state.skyDetail,
     elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: tall ? 65 : 51, prev: state.tip?.id, memo: state.memo,
   });
   state.memo = r.memo;
@@ -289,6 +365,14 @@ function draw() {
     pen('axis', NOW, 0.9, [4, 2.5]); line(x, 0, x, H);
     if (active === 'axis') { pen('axis', NOW, 0.9); arrow(x, H / 2, W / 2, H / 2); }
   }
+  if (g.lead) {
+    const p = ease('lead.now', g.lead.now), x = p.x * W, y = p.y * H, gx = ease('lead.goal', g.lead.goal.x) * W;
+    pen('lead', GOAL, 0.7); line(gx, 0, gx, H);
+    pen('lead', NOW, 0.8, [4, 2.5]);
+    for (const s of [-1, 1]) line(x, y, x + s * W * 0.45, H);
+    if (active === 'lead') { pen('lead', NOW, 0.9); arrow(x, y, gx, y); }
+    pen('lead', NOW, 0.9); c.beginPath(); c.arc(x, y, u * 2.2, 0, 7); c.fill();
+  }
   if (g.dot) {
     const p = ease('dot', g.dot), m = 0.44;
     const x = W / 2 + Math.max(-m, Math.min(m, p.x)) * W, y = H / 2 + Math.max(-m, Math.min(m, p.y)) * H;
@@ -363,3 +447,6 @@ $('scenes').onclick = (e) => {
 };
 
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
+
+enableMotion();
+start();

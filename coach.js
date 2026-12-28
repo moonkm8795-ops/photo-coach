@@ -49,18 +49,35 @@ export function classify({ objects = [], labels = [], elev = null, vertical = 0 
 }
 
 // ---------- 간단한 화소 분석 (gray: 밝기 배열) ----------
-// 좌우 대칭축. 줄마다 평균을 빼서 하늘·바닥 밝기 차이만으로 대칭이라 하지 않게 한다.
+// 3x3 가중 평균으로 살짝 흐리기
+function blur(src, w, h) {
+  const out = Float32Array.from(src);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    let s = 0;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) s += src[(y + j) * w + x + i] * (2 - Math.abs(i)) * (2 - Math.abs(j));
+    out[y * w + x] = s / 16;
+  }
+  return out;
+}
+
+// 좌우 대칭축. 햇빛 때문에 한쪽만 밝아도 찾도록 밝기가 아니라 윤곽선을 비교한다.
+// 줄마다 평균을 빼서 가로줄만 있는 장면을 대칭이라 하지 않게 한다.
 export function symmetry(gray, w, h) {
-  const g = new Float32Array(gray.length);
+  let g = new Float32Array(gray.length);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x;
+    g[i] = Math.min(60, Math.hypot(gray[i + 1] - gray[i - 1], gray[i + w] - gray[i - w]));
+  }
+  g = blur(blur(g, w, h), w, h);
   let energy = 0;
   for (let y = 0; y < h; y++) {
     let m = 0;
-    for (let x = 0; x < w; x++) m += gray[y * w + x];
+    for (let x = 0; x < w; x++) m += g[y * w + x];
     m /= w;
-    for (let x = 0; x < w; x++) { const v = gray[y * w + x] - m; g[y * w + x] = v; energy += v * v; }
+    for (let x = 0; x < w; x++) { g[y * w + x] -= m; energy += g[y * w + x] ** 2; }
   }
   const best = { axis: 0.5, score: 0 };
-  if (energy / g.length < 60) return best; // 거의 민무늬
+  if (energy / g.length < 8) return best; // 거의 민무늬
   for (let c2 = Math.round(w * 0.7); c2 <= w * 1.3; c2++) {
     // 축 = c2/2, 짝: x ↔ c2-1-x
     let ab = 0, aa = 0, bb = 0;
@@ -87,9 +104,38 @@ export function verticality(gray, w, h) {
   return strong < 30 ? 0 : clamp((vert / strong - 0.2) * 3, 0, 1);
 }
 
+// 유도선: 길·난간·복도처럼 비스듬한 선들이 한 점으로 모이는지 찾는다. 없으면 null.
+export function vanishing(gray, w, h) {
+  // 계단 현상으로 선 방향이 틀어지지 않게 먼저 살짝 흐린다.
+  const g = blur(gray, w, h);
+  const es = [];
+  for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++) {
+    const i = y * w + x;
+    const gx = (g[i + 1] - g[i - 1]) * 2 + g[i + 1 - w] - g[i - 1 - w] + g[i + 1 + w] - g[i - 1 + w];
+    const gy = (g[i + w] - g[i - w]) * 2 + g[i + w - 1] - g[i - w - 1] + g[i + w + 1] - g[i - w + 1];
+    const m = Math.hypot(gx, gy);
+    if (m < 70 || Math.abs(gx) < 0.3 * m || Math.abs(gy) < 0.3 * m) continue; // 가로·세로 선은 제외
+    es.push([x, y, gx / m, gy / m]);
+  }
+  if (es.length < 40) return null;
+  let best = null;
+  for (let vy = h * 0.2; vy <= h * 0.75; vy += 2) for (let vx = w * 0.12; vx <= w * 0.88; vx += 2) {
+    let left = 0, right = 0;
+    for (const [x, y, nx, ny] of es) {
+      if (y < vy + 3 || Math.abs((vx - x) * nx + (vy - y) * ny) > 1.6) continue;
+      if (x < vx) left++; else right++;
+    }
+    const n = Math.min(left, right) * 2; // 양쪽에서 함께 모여야 한다
+    if (!best || n > best.n) best = { x: vx / w, y: vy / h, n };
+  }
+  best.share = best.n / es.length;
+  return best.share > 0.2 && best.n >= 30 ? best : null;
+}
+
 // ---------- 구도 안내 ----------
 // 안내는 글이 아니라 "지금(now, 노란색)"을 "자리(goal, 흰색)"에 겹치는 그림이다.
 //   frame: 피사체 틀 {x,y,w,h}   line: 가로선 높이(+기울기)   axis: 세로 중심축
+//   lead: 유도선이 모이는 점 {x,y}
 //   pillars: 기둥선(폰을 세우면 똑바로 선다)   dot: 바로 아래 지점(폰을 눕히면 가운데로 온다)
 const union = (bs) => {
   const x = Math.min(...bs.map((b) => b.x)), y = Math.min(...bs.map((b) => b.y));
@@ -104,7 +150,7 @@ const pick = (v, list, before) => {
 const FIT = '노란 틀을 흰 틀에 겹치세요', LINE = '노란 선을 흰 선에 겹치세요';
 
 /** 반환: guides(그릴 것들), tip(지금 할 일 하나: {id, guide, text}), ok, memo(다음 호출에 넘길 값) */
-export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, vfov = 60, skyDetail = 0, prev = null, memo = {} }) {
+export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, lead = null, vfov = 60, skyDetail = 0, prev = null, memo = {} }) {
   const tips = [], guides = {}, next = {};
   let note = '';
   const over = (id, err, tol) => Math.abs(err) > (prev === id ? tol * 0.6 : tol);
@@ -124,6 +170,16 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     if (over('move', dx, tolX) || over('move', dy, tolY)) add('move', 'frame', FIT);
   };
   const at = (b, cx, cy, k = 1) => ({ x: cx - (b.w * k) / 2, y: cy - (b.h * k) / 2, w: b.w * k, h: b.h * k });
+
+  // 유도선이 모이는 점을 가운데나 3분할선에 둔다.
+  const leading = () => {
+    if (!lead) return;
+    const x = (next.lead = pick(lead.x, SPOTS, memo.lead));
+    guides.lead = { now: { x: lead.x, y: lead.y }, goal: { x, y: lead.y } };
+    note = '유도선';
+    if (over('lead', x - lead.x, 0.05)) add('lead', 'lead', '노란 점을 흰 선에 맞추세요');
+  };
+  const spot = (x) => (Math.abs(x - 0.5) < 0.01 ? '중앙 구도' : '3분할 구도');
 
   ({ portrait, food, arch, land })[scene]();
   return { guides, note, tip: tips[0] || null, tips, ok: tips.length === 0, memo: next };
@@ -155,7 +211,7 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     note = full ? '전신' : half ? '상반신' : '얼굴';
 
     // 카메라 높이: 기둥선이 벌어지거나 모이면 폰이 기울어진 것이다.
-    if (elev !== null && (full ? over('height', Math.min(0, elev), 12) : over('height', elev, 18))) {
+    if (elev !== null && (full ? over('height', Math.min(0, elev), 8) : over('height', elev, 18))) {
       guides.pillars = true;
       add('height', 'pillars', full ? '폰을 허리 높이로 낮춰 선을 세우세요' : `폰을 눈높이로 ${elev > 0 ? '올려' : '낮춰'} 선을 세우세요`);
     }
@@ -166,22 +222,31 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     const bx = full || half ? (shoulder.x + hip.x) / 2 : eye.x;
     let x = full || half ? pick(bx, SPOTS, memo.x) : 0.5;
     if (Math.abs(gaze) > (memo.gaze ? 0.3 : 0.45)) { x = gaze > 0 ? 1 / 3 : 2 / 3; next.gaze = true; note += ' · 시선 쪽 여백'; }
+    else note += ` · ${spot(x)}`;
     next.x = x;
 
     if (full) {
       const tall = foot - top, xs = pose.map((p) => p.x);
       const now = { x: Math.min(...xs) - 0.02, y: top, w: 0, h: tall };
       now.w = Math.max(...xs) + 0.02 - now.x;
-      const k = tall < 0.48 ? 0.6 / tall : tall > 0.92 ? 0.85 / tall : now.w > 1 ? 0.94 / now.w : 1;
+      // 여행 사진처럼 배경을 살릴 수 있게, 아주 작을 때만 다가가라고 한다.
+      const k = tall < 0.38 ? 0.5 / tall : tall > 0.92 ? 0.85 / tall : now.w > 1 ? 0.94 / now.w : 1;
       const h = tall * k, w = now.w * k, off = (now.x + now.w / 2 - bx) * k;
       // 팔이나 몸이 화면 밖으로 잘리지 않는 자리까지만 옮긴다.
       const cx = w > 0.96 ? 0.5 : clamp(x + off, 0.02 + w / 2, 0.98 - w / 2);
-      return fit(now, at(now, cx, clamp(0.54, h / 2 + 0.04, 0.96 - h / 2), k), 0.07, 0.07);
+      // 발을 사진 아래쪽에 가깝게 두면 다리가 길어 보인다.
+      return fit(now, at(now, cx, Math.max(h / 2 + 0.04, 0.94 - h / 2), k), 0.07, 0.07);
     }
     // 상반신·얼굴은 머리와 어깨를 틀로 삼는다.
     const wide = Math.max(Math.abs(pose[11].x - pose[12].x), face * 3), h = Math.max(shoulder.y - top, face * 3);
     const now = { x: eye.x - wide / 2, y: top, w: wide, h };
-    const goal = { ...now, x: now.x + x - bx, y: Math.max(0.03, top + (half ? 0.3 : 0.38) - eye.y) };
+    // 눈은 위쪽 3분할선에 둔다.
+    const goal = { ...now, x: now.x + x - bx, y: Math.max(0.03, top + 1 / 3 - eye.y) };
+    // 무릎에서 딱 잘리면 어색하다. 조금 다가가 허벅지에서 자른다.
+    if (half && knee.v > 0.5 && knee.y > 0.92 && knee.y < (prev === 'size' ? 1.06 : 1.02)) {
+      const k = 1.2, ex = goal.x + wide / 2, ey = goal.y + eye.y - top;
+      Object.assign(goal, { x: ex - (wide * k) / 2, y: ey - (eye.y - top) * k, w: wide * k, h: h * k });
+    }
     fit(now, goal, 0.07, 0.07);
   }
 
@@ -212,24 +277,34 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     if (!main.length) return;
     const b = union(main), size = Math.max(b.w, b.h), cx = b.x + b.w / 2;
     const cut = [b.x < 0.01, b.y < 0.01, b.x + b.w > 0.99, b.y + b.h > 0.99].filter(Boolean).length;
+    note = flat ? '바로 위에서' : '비스듬히 내려다보기';
     // 화면을 가득 채운 접사는 그대로 좋은 구도로 본다.
     const k = size < 0.42 ? 0.6 / size : cut === 3 && !animals.length ? 0.85 : 1;
     const x = (next.x = size * k < 0.55 && !flat ? pick(cx, SPOTS, memo.x) : 0.5);
-    fit(b, at(b, x, flat ? 0.5 : 0.54, k), 0.07, 0.09, 0.2);
+    fit(b, at(b, x, 0.5, k), 0.07, 0.09, 0.2);
   }
 
   function arch() {
     if (roll !== null || elev !== null) guides.pillars = true;
     if (elev !== null && elev > 25) add('upright', 'pillars', '뒤로 물러나 선을 똑바로 세우세요');
     else if ((elev !== null && over('upright', elev, 4)) || (roll !== null && over('upright', roll, 1.2))) add('upright', 'pillars', '노란 선을 흰 선에 맞춰 세우세요');
-    if (sym && sym.score > (memo.sym ? 0.45 : 0.55)) {
+    if (sym && sym.score > (memo.sym ? 0.36 : 0.42)) {
       next.sym = true; note = '좌우 대칭';
       guides.axis = { now: sym.axis, goal: 0.5 };
       if (over('axis', sym.axis - 0.5, 0.025)) add('axis', 'axis', '노란 축을 가운데 흰 선에 맞추세요');
-    }
+    } else leading();
   }
 
   function land() {
+    // 배경 속 인물이 있으면 인물 자리를 먼저 맞춘다.
+    const subj = [...people(objects), ...objects.filter((o) => ANIMAL_OBJ.has(o.name) || o.name === 'boat')]
+      .filter((o) => area(o) > 0.004).sort((a, b) => area(b) - area(a))[0];
+    if (subj) {
+      const x = (next.x = pick(subj.x + subj.w / 2, THIRDS, memo.x));
+      const now = { x: subj.x, y: subj.y, w: subj.w, h: subj.h };
+      note = '3분할 구도';
+      fit(now, at(now, x, subj.y + subj.h / 2), 0.06, 1);
+    }
     // 지평선은 렌즈 각도로 계산한다. 하늘이 밋밋하면 땅을, 볼거리가 있으면 하늘을 더 담는다.
     if (elev !== null && Math.abs(elev) < 28) {
       const now = lineY(0);
@@ -239,12 +314,7 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
       guides.line = { now, goal };
       if (over('line', goal - now, 0.06) || (roll !== null && over('line', roll, 1.5))) add('line', 'line', LINE);
     } else level(1.5);
-    const subj = [...people(objects), ...objects.filter((o) => ANIMAL_OBJ.has(o.name) || o.name === 'boat')]
-      .filter((o) => area(o) > 0.004).sort((a, b) => area(b) - area(a))[0];
-    if (subj) {
-      const x = (next.x = pick(subj.x + subj.w / 2, THIRDS, memo.x));
-      const now = { x: subj.x, y: subj.y, w: subj.w, h: subj.h };
-      fit(now, at(now, x, subj.y + subj.h / 2), 0.06, 1);
-    }
+    if (!subj) leading();
+    note ||= guides.line ? '3분할 구도' : '';
   }
 }
