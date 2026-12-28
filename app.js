@@ -1,4 +1,5 @@
-import { attitude, classify, coach, people, symmetry, vanishing, verticality } from './coach.js';
+import { attitude, classify, coach, evGain, exposure, people, symmetry, vanishing, verticality } from './coach.js';
+import { findPlan, PLANS, sketch } from './plans.js';
 
 const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const $ = (id) => document.getElementById(id);
@@ -8,7 +9,8 @@ const state = {
   mode: 'auto', scene: 'land', candidate: null, since: 0,
   att: { elev: null, roll: null, nadir: null }, quarter: 0,
   objects: [], labels: [], pose: null, sym: null, lead: null, seenLead: null, vertical: 0, skyDetail: 0,
-  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, front: false,
+  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, front: false, plan: null,
+  ev: 0, evCam: null, light: null, evWant: null, // 밝기: 지금 값, 카메라 지원, 측정값, 추천값
   zoom: 1, digital: 1, native: null, // zoom=전체 배율, digital=그중 화면을 잘라 키운 몫 running: false,
 };
 const ai = { pose: null, objects: null, scene: null };
@@ -67,6 +69,7 @@ async function openCamera() {
   video.srcObject = stream;
   await video.play();
   setupZoom();
+  setupLight();
 }
 
 // ---------- 줌: 카메라가 지원하는 만큼은 카메라로, 나머지는 화면을 잘라서 ----------
@@ -115,6 +118,52 @@ function showZoom() {
     b.setAttribute('aria-pressed', b === near);
     b.textContent = `${b === near ? Math.round(z * 10) / 10 : b.value}×`;
   }
+}
+
+// ---------- 밝기: 카메라 노출을 쓸 수 있으면 노출로, 아니면 화면과 사진을 함께 밝게 ----------
+function setupLight() {
+  const track = stream.getVideoTracks()[0], c = track.getCapabilities?.().exposureCompensation;
+  state.evCam = c && c.max > c.min ? { track, min: c.min, max: c.max } : null;
+  state.light = null;
+  setLight(0);
+}
+async function setLight(ev) {
+  const cam = state.evCam;
+  if (cam) {
+    ev = Math.min(cam.max, Math.max(cam.min, ev));
+    try { if (ev !== state.ev) await cam.track.applyConstraints({ advanced: [{ exposureCompensation: ev }] }); }
+    catch (e) { console.info('카메라 노출 불가', e.message); state.evCam = null; }
+    state.light = null;
+  }
+  state.ev = ev; state.evWant = null;
+  video.style.filter = !state.evCam && ev ? `brightness(${evGain(ev)})` : '';
+  $('evNow').hidden = !ev;
+  $('evNow').textContent = `밝기 ${ev > 0 ? '+' : ''}${ev} ✕`;
+  $('evNow').setAttribute('aria-label', '밝기 조절 취소');
+}
+$('evNow').onclick = () => setLight(0);
+$('lightTip').onclick = () => { if (state.evWant !== null) setLight(state.evWant); };
+
+// 화면에 보인 밝기 그대로 사진에도 적용한다. 큰 사진도 되도록 나눠서 처리한다.
+function brighten(ctx, gain) {
+  const { width: w, height: h } = ctx.canvas, lut = Uint8ClampedArray.from({ length: 256 }, (_, i) => i * gain);
+  for (let y = 0; y < h; y += 256) {
+    const im = ctx.getImageData(0, y, w, Math.min(256, h - y)), d = im.data;
+    for (let i = 0; i < d.length; i += 4) { d[i] = lut[d[i]]; d[i + 1] = lut[d[i + 1]]; d[i + 2] = lut[d[i + 2]]; }
+    ctx.putImageData(im, 0, y);
+  }
+}
+function measureLight(g, w, h) {
+  const f = state.result?.focus;
+  let all = 0, inn = 0, n = 0;
+  for (const v of g) all += v;
+  if (f) {
+    const x0 = Math.max(0, Math.floor(f.x * w)), x1 = Math.min(w, Math.ceil((f.x + f.w) * w)), y0 = Math.max(0, Math.floor(f.y * h)), y1 = Math.min(h, Math.ceil((f.y + f.h) * h));
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) { inn += g[y * w + x]; n++; }
+  }
+  const now = { spot: n ? inn / n : null, around: n && n < g.length ? (all - inn) / (g.length - n) : all / g.length, whole: all / g.length }, o = state.light;
+  for (const k in now) if (o && o[k] !== null && now[k] !== null) now[k] = o[k] + (now[k] - o[k]) * 0.3;
+  state.light = now;
 }
 
 // 두 손가락으로 벌리고 오므리기
@@ -290,6 +339,7 @@ function analyze(now) {
     tiny.drawImage(cv, 0, 0, w, h);
     const d = tiny.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
     for (let i = 0; i < g.length; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
+    measureLight(g, w, h);
     state.vertical = verticality(g, w, h);
     if (scene === 'arch') state.sym = symmetry(g, w, h);
     // 유도선은 두 번 연속 비슷한 곳에서 찾았을 때만 믿는다.
@@ -342,7 +392,7 @@ function guide(now) {
   const r = coach({
     scene, objects: state.objects, pose: state.pose, sym: state.sym, lead: state.lead, skyDetail: state.skyDetail,
     elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: (360 / Math.PI) * Math.atan(Math.tan(((tall ? 65 : 51) * Math.PI) / 360) / state.zoom),
-    zoom: state.zoom, zoomMin: zoomRange().min, zoomMax: 3, selfie: state.front, prev: state.tip?.id, memo: state.memo,
+    zoom: state.zoom, zoomMin: zoomRange().min, zoomMax: 3, selfie: state.front, plan: state.plan, prev: state.tip?.id, memo: state.memo,
   });
   state.memo = r.memo;
   // 안내는 최소 0.5초 유지, 초록불은 0.3초 이상 맞아야 켠다.
@@ -365,6 +415,13 @@ function guide(now) {
   const z = ok ? null : tip?.zoom;
   $('zoomTip').hidden = !z;
   if (z) { const t = `${z}×로 ${z > state.zoom ? '줌인' : '줌아웃'}`; if ($('zoomTip').textContent !== t) $('zoomTip').textContent = t; }
+  // 밝기는 줌으로 크기를 맞춘 다음에 권한다. 촬영을 막지는 않는다.
+  state.evWant = !z && ai.scene && state.light ? exposure({ scene, ...state.light, ev: state.ev, builtin: Boolean(state.evCam) }) : null;
+  $('lightTip').hidden = state.evWant === null;
+  if (state.evWant !== null) {
+    const v = state.evWant, t = v === 0 ? '밝기 원래대로' : `밝기 ${v > 0 ? '+' : ''}${v} 적용`;
+    if ($('lightTip').textContent !== t) $('lightTip').textContent = t;
+  }
   $('note').hidden = !r.note; $('note').textContent = r.note ?? '';
   view.classList.toggle('ok', ok); $('shot').classList.toggle('ok', ok);
   for (const b of $('scenes').children) b.classList.toggle('found', state.mode === 'auto' && Boolean(ai.scene) && b.dataset.s === scene);
@@ -452,6 +509,13 @@ function draw() {
     if (active === 'lead') { pen('lead', NOW, 0.9); arrow(x, y, gx, y); }
     pen('lead', NOW, 0.9); c.beginPath(); c.arc(x, y, u * 2.2, 0, 7); c.fill();
   }
+  if (g.heads) {
+    const { now, goal } = g.heads;
+    pen('heads', GOAL, 0.7, [2.5, 2]); c.beginPath();
+    goal.forEach((p, i) => c[i ? 'lineTo' : 'moveTo'](p.x * W, p.y * H)); c.stroke();
+    pen('heads', NOW, 0.9);
+    for (const p of now) { c.beginPath(); c.arc(p.x * W, p.y * H, u * 1.8, 0, 7); c.fill(); }
+  }
   if (g.dot) {
     const p = ease('dot', g.dot), m = 0.44;
     const x = W / 2 + Math.max(-m, Math.min(m, p.x)) * W, y = H / 2 + Math.max(-m, Math.min(m, p.y)) * H;
@@ -503,6 +567,7 @@ $('shot').onclick = async () => {
     const [src, w, h] = await takeStill();
     const ctx = document.createElement('canvas').getContext('2d');
     drawUpright(ctx, src, w, h, Math.min(1, Math.sqrt((16e6 * state.digital ** 2) / (w * h))), true); // 아이폰 캔버스 한도
+    if (state.ev && !state.evCam) brighten(ctx, evGain(state.ev));
     const blob = await new Promise((r) => ctx.canvas.toBlob(r, 'image/jpeg', 0.95));
     if (!blob) throw new Error('no image');
     const d = new Date(), p = (n) => String(n).padStart(2, '0');
@@ -545,9 +610,33 @@ $('flip').onclick = async () => {
   $('flip').disabled = false;
 };
 
+// ---------- 구도 도감 ----------
+function setPlan(plan) {
+  Object.assign(state, { plan, mode: plan?.scene ?? 'auto', memo: {}, tip: null, tipAt: 0, okSince: 0 });
+  for (const x of $('scenes').children) x.setAttribute('aria-pressed', x.dataset.s === state.mode);
+  for (const x of document.querySelectorAll('.cards button')) x.setAttribute('aria-pressed', x.value === plan?.id);
+  $('book').classList.toggle('on', Boolean(plan));
+}
+for (const { group, list } of PLANS) {
+  const h = Object.assign(document.createElement('h3'), { textContent: group }), cards = Object.assign(document.createElement('div'), { className: 'cards' });
+  cards.innerHTML = list.map((p) => `<button value="${p.id}" aria-pressed="false">${sketch(p)}<b>${p.name}</b><span>${p.how}</span></button>`).join('');
+  $('list').append(h, cards);
+}
+const closePlans = () => { $('plans').hidden = true; $('book').focus({ preventScroll: true }); };
+$('book').onclick = () => { $('plans').hidden = false; $('closePlans').focus({ preventScroll: true }); };
+$('closePlans').onclick = closePlans;
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('plans').hidden) closePlans(); });
+$('list').onclick = (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  setPlan(b.id === 'auto' ? null : findPlan(b.value));
+  closePlans();
+};
+
 $('scenes').onclick = (e) => {
   const b = e.target.closest('button');
   if (!b) return;
+  setPlan(null);
   state.mode = b.dataset.s; state.memo = {}; state.tip = null; state.tipAt = 0;
   for (const x of $('scenes').children) x.setAttribute('aria-pressed', x === b);
 };
