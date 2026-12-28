@@ -1,0 +1,318 @@
+import { attitude, classify, coach, symmetry, verticality } from './coach.js';
+
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
+const $ = (id) => document.getElementById(id);
+const video = $('video'), over = $('over'), view = $('view'), stage = $('stage'), hud = $('hud');
+
+const ARROWS = {
+  left: 'M20 12H4M10 6l-6 6 6 6', right: 'M4 12h16M14 6l6 6-6 6',
+  up: 'M12 20V4M6 10l6-6 6 6', down: 'M12 4v16M6 14l6 6 6-6',
+  raise: 'M12 20V8M6 14l6-6 6 6M5 4h14', lower: 'M12 4v12M6 10l6 6 6-6M5 20h14',
+  ccw: 'M4 4v6h6M4.5 10a8 8 0 1 1-.4 5', cw: 'M20 4v6h-6M19.5 10a8 8 0 1 0 .4 5',
+  forward: 'M4 4l6 6M10 5v5H5M20 20l-6-6M14 19v-5h5', back: 'M10 10L4 4M4 9V4h5M14 14l6 6M20 15v5h-5',
+};
+
+const state = {
+  mode: 'auto', scene: 'land', candidate: null, since: 0,
+  att: { elev: null, roll: null }, quarter: 0,
+  objects: [], labels: [], pose: null, sym: null, vertical: 0, skyDetail: 0,
+  tip: null, tipAt: 0, okSince: 0, result: null, running: false,
+};
+const ai = { pose: null, objects: null, scene: null };
+let stream = null, photo = null;
+
+// ---------- 시작 ----------
+$('start').onclick = async () => {
+  $('err').textContent = '';
+  // 아이폰은 버튼을 누른 순간에만 동작 센서 허락을 물을 수 있어 카메라보다 먼저 요청한다.
+  const motion = globalThis.DeviceOrientationEvent?.requestPermission;
+  const asked = motion ? motion.call(DeviceOrientationEvent).catch(() => 'denied') : 'granted';
+  try {
+    if (!navigator.mediaDevices) throw new Error('insecure');
+    if ((await asked) === 'granted') addEventListener('deviceorientation', onOrientation);
+    await openCamera();
+  } catch (e) {
+    $('err').textContent =
+      e.name === 'NotAllowedError' ? '카메라 사용이 막혀 있어요. 아이폰 설정 > 앱 > Safari > 카메라에서 허용한 뒤 다시 눌러 주세요.'
+      : e.message === 'insecure' ? '카메라는 https 주소에서만 켜져요.'
+      : `카메라를 켜지 못했어요. 다른 앱이 카메라를 쓰고 있는지 확인해 주세요. (${e.name})`;
+    return;
+  }
+  $('intro').hidden = true; $('cam').hidden = false;
+  layout();
+  state.running = true;
+  requestAnimationFrame(draw);
+  think();
+  loadAI();
+};
+
+async function openCamera() {
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 }, aspectRatio: { ideal: 4 / 3 } },
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+async function loadAI() {
+  try {
+    $('status').textContent = 'AI 준비 중…';
+    const v = await import(`${CDN}/vision_bundle.mjs`);
+    const files = await v.FilesetResolver.forVisionTasks(`${CDN}/wasm`);
+    const opt = (model, more) => ({ baseOptions: { modelAssetPath: `models/${model}`, delegate: 'CPU' }, runningMode: 'VIDEO', ...more });
+    ai.pose = await v.PoseLandmarker.createFromOptions(files, opt('pose.task', { numPoses: 1 }));
+    ai.objects = await v.ObjectDetector.createFromOptions(files, opt('objects.tflite', { scoreThreshold: 0.35, maxResults: 12 }));
+    ai.scene = await v.ImageClassifier.createFromOptions(files, opt('scene.tflite', { maxResults: 8 }));
+    $('status').textContent = state.att.elev === null ? '동작 센서가 꺼져 있어 수평·각도 안내는 빠져요' : '';
+  } catch (e) {
+    console.error(e);
+    $('status').textContent = 'AI를 불러오지 못했어요. 인터넷 연결 후 다시 열어 주세요';
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !state.running) return;
+  const t = stream?.getVideoTracks()[0];
+  if (!t || t.readyState === 'ended' || t.muted) openCamera().catch(console.error);
+  else video.play().catch(() => {});
+});
+
+// ---------- 기울기 ----------
+function onOrientation(e) {
+  if (e.beta === null) return;
+  const a = attitude(e.beta, e.gamma, globalThis.orientation ?? screen.orientation?.angle ?? 0);
+  const s = state.att, k = 0.25;
+  const mix = (from, to) => (from === null || to === null || Math.abs(to - from) > 90 ? to : from + (to - from) * k);
+  state.att = { elev: mix(s.elev, a.elev), roll: mix(s.roll, a.roll) };
+  // 화면 회전을 잠근 채 가로로 들어도 안내와 사진이 똑바로 서게 한다.
+  const r = state.att.roll;
+  if (r !== null) {
+    let d = r - state.quarter * 90;
+    d = ((d + 540) % 360) - 180;
+    if (Math.abs(d) > 55) { state.quarter = Math.round(r / 90); if (state.quarter === -2) state.quarter = 2; layout(); }
+  }
+}
+const residualRoll = () => {
+  const r = state.att.roll;
+  return r === null ? null : ((r - state.quarter * 90 + 540) % 360) - 180;
+};
+
+// ---------- 화면 배치: 보이는 그대로 찍히도록 영상 전체를 보여 준다 ----------
+function layout() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || !stage.clientWidth) return;
+  const k = Math.min(stage.clientWidth / vw, stage.clientHeight / vh);
+  const w = Math.floor(vw * k), h = Math.floor(vh * k);
+  Object.assign(view.style, { width: `${w}px`, height: `${h}px`, left: `${(stage.clientWidth - w) / 2}px`, top: `${(stage.clientHeight - h) / 2}px` });
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  over.width = w * dpr; over.height = h * dpr;
+  const side = state.quarter % 2 !== 0;
+  Object.assign(hud.style, { width: `${side ? h : w}px`, height: `${side ? w : h}px`, transform: `translate(-50%,-50%) rotate(${-state.quarter * 90}deg)` });
+}
+addEventListener('resize', layout);
+video.addEventListener('resize', layout);
+
+// 원본(영상·사진)을 똑바로 세워 캔버스에 그린다.
+function drawUpright(ctx, src, sw, sh, scale) {
+  const side = state.quarter % 2 !== 0, w = Math.round(sw * scale), h = Math.round(sh * scale);
+  const c = ctx.canvas, W = side ? h : w, H = side ? w : h;
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  ctx.setTransform(1, 0, 0, 1, W / 2, H / 2);
+  ctx.rotate((state.quarter * Math.PI) / 2);
+  ctx.drawImage(src, -w / 2, -h / 2, w, h);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+// ---------- AI 인식과 안내 ----------
+const work = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+const tiny = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+const last = { objects: 0, scene: 0, pixels: 0 };
+let lastTs = 0;
+
+function analyze(now) {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  drawUpright(work, video, vw, vh, 512 / Math.max(vw, vh));
+  const cv = work.canvas, W = cv.width, H = cv.height;
+  const ts = (lastTs = Math.max(lastTs + 1, Math.round(now)));
+  const scene = currentScene();
+
+  if (ai.objects && now - last.objects > 400) {
+    last.objects = now;
+    state.objects = ai.objects.detectForVideo(cv, ts).detections.map(({ boundingBox: b, categories: [c] }) => {
+      const x0 = Math.max(0, b.originX / W), y0 = Math.max(0, b.originY / H);
+      return { name: c.categoryName, score: c.score, x: x0, y: y0, w: Math.min(1, (b.originX + b.width) / W) - x0, h: Math.min(1, (b.originY + b.height) / H) - y0 };
+    });
+  } else if (ai.scene && state.mode === 'auto' && now - last.scene > 1000) {
+    last.scene = now;
+    state.labels = (ai.scene.classifyForVideo(cv, ts).classifications[0]?.categories ?? []).map((c) => ({ name: c.categoryName, score: c.score }));
+  } else if (ai.pose && scene === 'portrait') {
+    const p = ai.pose.detectForVideo(cv, ts).landmarks[0];
+    const next = p?.map((l) => ({ x: l.x, y: l.y, v: l.visibility ?? 1 })) ?? null;
+    state.pose = next && state.pose ? next.map((l, i) => ({ x: (l.x + state.pose[i].x) / 2, y: (l.y + state.pose[i].y) / 2, v: l.v })) : next;
+  }
+  if (scene !== 'portrait') state.pose = null;
+
+  if (now - last.pixels > 300) {
+    last.pixels = now;
+    const w = 64, h = Math.round((64 * H) / W);
+    if (tiny.canvas.width !== w || tiny.canvas.height !== h) { tiny.canvas.width = w; tiny.canvas.height = h; }
+    tiny.drawImage(cv, 0, 0, w, h);
+    const d = tiny.getImageData(0, 0, w, h).data, g = new Float32Array(w * h);
+    for (let i = 0; i < g.length; i++) g[i] = 0.3 * d[i * 4] + 0.59 * d[i * 4 + 1] + 0.11 * d[i * 4 + 2];
+    state.vertical = verticality(g, w, h);
+    if (scene === 'arch') state.sym = symmetry(g, w, h);
+    // 위쪽 1/3에 볼거리가 얼마나 있는지
+    let e = 0, n = 0;
+    for (let y = 0; y < h / 3; y++) for (let x = 1; x < w; x++) { e += Math.abs(g[y * w + x] - g[y * w + x - 1]); n++; }
+    state.skyDetail = Math.min(1, e / n / 8);
+  }
+}
+
+const currentScene = () => (state.mode === 'auto' ? state.scene : state.mode);
+
+function think() {
+  const now = performance.now();
+  if (video.readyState >= 2 && video.videoWidth && !document.hidden && $('review').hidden) {
+    try { analyze(now); } catch (e) { console.error(e); }
+    if (state.mode === 'auto' && ai.scene) {
+      const c = classify({ objects: state.objects, labels: state.labels, elev: state.att.elev, vertical: state.vertical });
+      if (c === state.scene) state.candidate = null;
+      else if (c !== state.candidate) { state.candidate = c; state.since = now; }
+      else if (now - state.since > 1300) { state.scene = c; state.candidate = null; }
+    }
+    guide(now);
+  }
+  setTimeout(think, 60);
+}
+
+function guide(now) {
+  const scene = currentScene(), tall = work.canvas.height >= work.canvas.width;
+  const r = coach({
+    scene, objects: state.objects, pose: state.pose, sym: state.sym, skyDetail: state.skyDetail,
+    elev: state.att.elev, roll: residualRoll(), vfov: tall ? 65 : 51, prev: state.tip?.id,
+  });
+  // 안내는 최소 0.8초 유지, 초록불은 0.3초 이상 맞아야 켠다.
+  const same = r.tip?.id === state.tip?.id && r.tip?.dir === state.tip?.dir;
+  if (same) state.tip = r.tip;
+  else if (now - state.tipAt > 800) { state.tip = r.tip; state.tipAt = now; }
+  if (!r.ok) state.okSince = 0; else if (!state.okSince) state.okSince = now;
+  // AI나 센서 없이는 "좋다"고 단정하지 않는다.
+  const known = ai.scene && state.att.elev !== null;
+  const ok = Boolean(known && state.okSince && now - state.okSince > 300 && !state.tip);
+  state.result = { ...r, ok };
+
+  const tip = state.tip;
+  $('tip').hidden = !tip && !ok;
+  $('tip').className = ok ? 'ok' : '';
+  const text = ok ? '좋아요! 지금 찍으세요' : tip?.text ?? '';
+  if ($('tipText').textContent !== text) $('tipText').textContent = text;
+  document.querySelector('#tip svg').style.display = !ok && tip?.dir ? '' : 'none';
+  if (tip?.dir) $('arrow').setAttribute('d', ARROWS[tip.dir]);
+  $('note').hidden = !r.note; $('note').textContent = r.note ?? '';
+  view.classList.toggle('ok', ok); $('shot').classList.toggle('ok', ok);
+  for (const b of $('scenes').children) b.classList.toggle('found', state.mode === 'auto' && Boolean(ai.scene) && b.dataset.s === scene);
+}
+
+// ---------- 격자·목표점 그리기 ----------
+const smooth = { s: null, t: null };
+function ease(key, p) {
+  const o = smooth[key];
+  smooth[key] = p && o ? { x: o.x + (p.x - o.x) * 0.2, y: o.y + (p.y - o.y) * 0.2 } : p;
+  return smooth[key];
+}
+function draw() {
+  requestAnimationFrame(draw);
+  if (!$('review').hidden) return;
+  const c = over.getContext('2d'), side = state.quarter % 2 !== 0;
+  const W = side ? over.height : over.width, H = side ? over.width : over.height, u = Math.min(W, H) / 100;
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, over.width, over.height);
+  c.translate(over.width / 2, over.height / 2);
+  c.rotate((-state.quarter * Math.PI) / 2);
+  c.translate(-W / 2, -H / 2);
+  const line = (x1, y1, x2, y2) => { c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke(); };
+
+  c.strokeStyle = 'rgba(255,255,255,.35)'; c.lineWidth = u * 0.25;
+  for (const f of [1 / 3, 2 / 3]) { line(W * f, 0, W * f, H); line(0, H * f, W, H * f); }
+
+  const r = state.result;
+  if (!r) return;
+  if (r.horizonTarget) {
+    c.setLineDash([u * 2, u * 2]); c.lineWidth = u * 0.5; c.strokeStyle = r.ok ? '#4ade80' : '#ffd60a';
+    line(0, H * r.horizonTarget, W, H * r.horizonTarget); c.setLineDash([]);
+  }
+  // 수평계: 짧은 선이 실제 수평을 가리킨다.
+  const roll = residualRoll();
+  if (roll !== null) {
+    c.save(); c.translate(W / 2, H / 2);
+    c.lineWidth = u * 0.5; c.strokeStyle = 'rgba(255,255,255,.6)';
+    line(-u * 17, 0, -u * 12, 0); line(u * 12, 0, u * 17, 0);
+    c.rotate((-roll * Math.PI) / 180);
+    c.strokeStyle = Math.abs(roll) < 1.5 ? '#4ade80' : '#ffd60a';
+    line(-u * 11, 0, u * 11, 0); c.restore();
+  }
+  const s = ease('s', r.subject), t = ease('t', r.target);
+  if (s && t) {
+    c.lineWidth = u * 0.9; c.strokeStyle = r.ok ? '#4ade80' : '#ffd60a'; c.fillStyle = c.strokeStyle;
+    c.beginPath(); c.arc(t.x * W, t.y * H, u * 5, 0, 7); c.stroke();
+    c.beginPath(); c.arc(s.x * W, s.y * H, u * 2, 0, 7); c.fill();
+  }
+}
+
+// ---------- 촬영·저장 ----------
+const limit = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('timeout')), ms))]);
+
+async function takeStill() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  // 지원하는 기기에서는 더 선명한 정지 사진을 쓰고, 화면과 비율이 다르면 영상 장면을 쓴다.
+  if (globalThis.ImageCapture) {
+    try {
+      const blob = await limit(new ImageCapture(stream.getVideoTracks()[0]).takePhoto(), 2500);
+      const img = await createImageBitmap(blob);
+      if (img.width > vw && Math.abs(img.width / img.height - vw / vh) < 0.03) return [img, img.width, img.height];
+    } catch (e) { console.info('takePhoto', e.message); }
+  }
+  return [video, vw, vh];
+}
+
+$('shot').onclick = async () => {
+  $('shot').disabled = true;
+  try {
+    const [src, w, h] = await takeStill();
+    const ctx = document.createElement('canvas').getContext('2d');
+    drawUpright(ctx, src, w, h, Math.min(1, Math.sqrt(16e6 / (w * h)))); // 아이폰 캔버스 한도
+    const blob = await new Promise((r) => ctx.canvas.toBlob(r, 'image/jpeg', 0.95));
+    if (!blob) throw new Error('no image');
+    const d = new Date(), p = (n) => String(n).padStart(2, '0');
+    photo = new File([blob], `구도코치_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.jpg`, { type: 'image/jpeg' });
+    URL.revokeObjectURL($('shotImg').src);
+    $('shotImg').src = URL.createObjectURL(photo);
+    $('save').textContent = '사진 저장';
+    $('review').hidden = false;
+  } catch (e) {
+    console.error(e);
+    $('status').textContent = '사진을 찍지 못했어요. 다시 눌러 주세요';
+  }
+  $('shot').disabled = false;
+};
+$('again').onclick = () => { $('review').hidden = true; video.play().catch(() => {}); };
+$('save').onclick = async () => {
+  if (navigator.canShare?.({ files: [photo] })) {
+    try { await navigator.share({ files: [photo] }); } catch (e) { if (e.name !== 'AbortError') console.error(e); return; }
+  } else {
+    const a = Object.assign(document.createElement('a'), { href: $('shotImg').src, download: photo.name });
+    a.click();
+  }
+  $('again').click();
+};
+
+$('scenes').onclick = (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  state.mode = b.dataset.s; state.tip = null; state.tipAt = 0;
+  for (const x of $('scenes').children) x.setAttribute('aria-pressed', x === b);
+};
+
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
