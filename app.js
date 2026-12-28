@@ -106,9 +106,9 @@ function detect(k, cv, ts, useBetter = true) {
   if (!b) return ai[k].detectForVideo(cv, ts);
   const t = performance.now(), out = b.detectForVideo(cv, ts), c = cost[k];
   c.push(performance.now() - t);
-  if (c.length > 15) c.shift();
-  // 처음 몇 번은 준비 시간이 섞이므로 15번을 채운 뒤 가운데 값으로 판단한다.
-  if (c.length === 15 && typical(k) > BETTER[k].budget) {
+  if (c.length > 7) c.shift();
+  // 처음 몇 번은 준비 시간이 섞이므로 7번을 채운 뒤 가운데 값으로 판단한다.
+  if (c.length === 7 && typical(k) > BETTER[k].budget) {
     b.close(); delete better[k]; cost[k] = [];
     saved(`slow-${BETTER[k].file}`, '1');
     console.info('가벼운 AI로 전환', k);
