@@ -8,7 +8,7 @@ const state = {
   mode: 'auto', scene: 'land', candidate: null, since: 0,
   att: { elev: null, roll: null, nadir: null }, quarter: 0,
   objects: [], labels: [], pose: null, sym: null, lead: null, seenLead: null, vertical: 0, skyDetail: 0,
-  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, running: false,
+  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, front: false, running: false,
 };
 const ai = { pose: null, objects: null, scene: null };
 let stream = null, photo = null;
@@ -61,7 +61,7 @@ async function openCamera() {
   stream?.getTracks().forEach((t) => t.stop());
   stream = await navigator.mediaDevices.getUserMedia({
     audio: false,
-    video: { facingMode: { ideal: 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 }, aspectRatio: { ideal: 4 / 3 } },
+    video: { facingMode: { ideal: state.front ? 'user' : 'environment' }, width: { ideal: 4032 }, height: { ideal: 3024 }, aspectRatio: { ideal: 4 / 3 } },
   });
   video.srcObject = stream;
   await video.play();
@@ -127,7 +127,9 @@ document.addEventListener('visibilitychange', () => {
 // ---------- 기울기 ----------
 function onOrientation(e) {
   if (e.beta === null) return;
-  const a = attitude(e.beta, e.gamma, globalThis.orientation ?? screen.orientation?.angle ?? 0);
+  let a = attitude(e.beta, e.gamma, globalThis.orientation ?? screen.orientation?.angle ?? 0);
+  // 전면 카메라는 반대쪽을 보므로 렌즈 높이각이 뒤집힌다.
+  if (state.front) a = { elev: -a.elev, roll: a.roll, nadir: null };
   const s = state.att, k = 0.25;
   const mix = (from, to) => (from === null || to === null || Math.abs(to - from) > 90 ? to : from + (to - from) * k);
   state.att = { elev: mix(s.elev, a.elev), roll: mix(s.roll, a.roll), nadir: a.nadir };
@@ -168,12 +170,15 @@ addEventListener('resize', layout);
 video.addEventListener('resize', layout);
 
 // 원본(영상·사진)을 똑바로 세워 캔버스에 그린다.
-function drawUpright(ctx, src, sw, sh, scale) {
+// 셀카는 화면처럼 거울로 뒤집어 그린다. 저장할 때(save)는 아이폰 기본 카메라처럼 뒤집지 않는다.
+function drawUpright(ctx, src, sw, sh, scale, save = false) {
   const side = state.quarter % 2 !== 0, w = Math.round(sw * scale), h = Math.round(sh * scale);
   const c = ctx.canvas, W = side ? h : w, H = side ? w : h;
   if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
   ctx.setTransform(1, 0, 0, 1, W / 2, H / 2);
+  if (state.front && save) ctx.scale(-1, 1);
   ctx.rotate((state.quarter * Math.PI) / 2);
+  if (state.front) ctx.scale(-1, 1);
   ctx.drawImage(src, -w / 2, -h / 2, w, h);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }
@@ -247,7 +252,7 @@ function zoomOnPerson(cv) {
   return { canvas: c, x, y, w, h };
 }
 
-const currentScene = () => (state.mode === 'auto' ? state.scene : state.mode);
+const currentScene = () => (state.mode !== 'auto' ? state.mode : state.front ? 'portrait' : state.scene);
 
 function think() {
   const now = performance.now();
@@ -268,7 +273,7 @@ function guide(now) {
   const scene = currentScene(), tall = work.canvas.height >= work.canvas.width;
   const r = coach({
     scene, objects: state.objects, pose: state.pose, sym: state.sym, lead: state.lead, skyDetail: state.skyDetail,
-    elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: tall ? 65 : 51, prev: state.tip?.id, memo: state.memo,
+    elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: tall ? 65 : 51, selfie: state.front, prev: state.tip?.id, memo: state.memo,
   });
   state.memo = r.memo;
   // 안내는 최소 0.5초 유지, 초록불은 0.3초 이상 맞아야 켠다.
@@ -413,7 +418,7 @@ $('shot').onclick = async () => {
   try {
     const [src, w, h] = await takeStill();
     const ctx = document.createElement('canvas').getContext('2d');
-    drawUpright(ctx, src, w, h, Math.min(1, Math.sqrt(16e6 / (w * h)))); // 아이폰 캔버스 한도
+    drawUpright(ctx, src, w, h, Math.min(1, Math.sqrt(16e6 / (w * h))), true); // 아이폰 캔버스 한도
     const blob = await new Promise((r) => ctx.canvas.toBlob(r, 'image/jpeg', 0.95));
     if (!blob) throw new Error('no image');
     const d = new Date(), p = (n) => String(n).padStart(2, '0');
@@ -437,6 +442,24 @@ $('save').onclick = async () => {
     a.click();
   }
   $('again').click();
+};
+
+$('flip').onclick = async () => {
+  $('flip').disabled = true;
+  const turn = async () => {
+    state.front = !state.front;
+    await openCamera();
+  };
+  try { await turn(); } catch (e) {
+    console.error(e);
+    await turn().catch(console.error); // 전면 카메라가 안 켜지면 원래 카메라로
+  }
+  view.classList.toggle('front', state.front);
+  $('flip').setAttribute('aria-label', state.front ? '뒤쪽 카메라로 전환' : '셀카 카메라로 전환');
+  Object.assign(state, { objects: [], labels: [], pose: null, sym: null, lead: null, seenLead: null, tip: null, tipAt: 0, okSince: 0, result: null, memo: {}, candidate: null, att: { elev: null, roll: null, nadir: null } });
+  crop = null; eased = {};
+  layout();
+  $('flip').disabled = false;
 };
 
 $('scenes').onclick = (e) => {

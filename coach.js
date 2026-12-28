@@ -150,7 +150,7 @@ const pick = (v, list, before) => {
 const FIT = '노란 틀을 흰 틀에 겹치세요', LINE = '노란 선을 흰 선에 겹치세요';
 
 /** 반환: guides(그릴 것들), tip(지금 할 일 하나: {id, guide, text}), ok, memo(다음 호출에 넘길 값) */
-export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, lead = null, vfov = 60, skyDetail = 0, prev = null, memo = {} }) {
+export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, lead = null, vfov = 60, skyDetail = 0, selfie = false, prev = null, memo = {} }) {
   const tips = [], guides = {}, next = {};
   let note = '';
   const over = (id, err, tol) => Math.abs(err) > (prev === id ? tol * 0.6 : tol);
@@ -211,7 +211,13 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     note = full ? '전신' : half ? '상반신' : '얼굴';
 
     // 카메라 높이: 기둥선이 벌어지거나 모이면 폰이 기울어진 것이다.
-    if (elev !== null && (full ? over('height', Math.min(0, elev), 8) : over('height', elev, 18))) {
+    // 셀카는 눈보다 살짝 위에서 내려다보는 각도가 자연스럽다.
+    if (selfie && !full && elev !== null) {
+      if (over('angle', elev + 15, 22)) {
+        guides.line = { now: lineY(-15), goal: 0.5 };
+        add('angle', 'line', elev > -15 ? '폰을 눈보다 살짝 위로 들어 두 선을 겹치세요' : '폰을 조금 내려 두 선을 겹치세요');
+      }
+    } else if (elev !== null && (full ? over('height', Math.min(0, elev), 8) : over('height', elev, 18))) {
       guides.pillars = true;
       add('height', 'pillars', full ? '폰을 허리 높이로 낮춰 선을 세우세요' : `폰을 눈높이로 ${elev > 0 ? '올려' : '낮춰'} 선을 세우세요`);
     }
