@@ -13,7 +13,7 @@ self.addEventListener('fetch', (e) => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const load = async () => {
-      const r = await fetch(e.request);
+      const r = await fetch(e.request, big ? {} : { cache: 'no-cache' });
       if (r.status === 200 || r.type === 'opaque') e.waitUntil(cache.put(e.request, r.clone()));
       return r;
     };

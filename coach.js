@@ -12,10 +12,13 @@ export function attitude(beta, gamma, screenAngle = 0) {
   const x = -Math.cos(b) * Math.sin(g), y = Math.sin(b), z = Math.cos(b) * Math.cos(g);
   const elev = deg(Math.asin(clamp(-z, -1, 1)));
   // 바닥이나 하늘을 향하면 좌우 기울기는 의미가 없다.
-  if (Math.hypot(x, y) < 0.42) return { elev, roll: null };
+  // nadir: 바로 아래 지점이 보이는 방향(오른쪽 +, 아래 +, 탄젠트 값). 폰을 눕혀 내려다볼 때만 쓴다.
+  const a = rad(-screenAngle), nx = -x / z, ny = y / z;
+  const nadir = z > 0.5 ? { x: nx * Math.cos(a) - ny * Math.sin(a), y: nx * Math.sin(a) + ny * Math.cos(a) } : null;
+  if (Math.hypot(x, y) < 0.42) return { elev, roll: null, nadir };
   let roll = deg(Math.atan2(-x, y)) + screenAngle;
   roll = ((((roll + 180) % 360) + 360) % 360) - 180;
-  return { elev, roll };
+  return { elev, roll, nadir };
 }
 
 // ---------- 장면 구분 ----------
@@ -85,52 +88,60 @@ export function verticality(gray, w, h) {
 }
 
 // ---------- 구도 안내 ----------
+// 안내는 글이 아니라 "지금(now, 노란색)"을 "자리(goal, 흰색)"에 겹치는 그림이다.
+//   frame: 피사체 틀 {x,y,w,h}   line: 가로선 높이(+기울기)   axis: 세로 중심축
+//   pillars: 기둥선(폰을 세우면 똑바로 선다)   dot: 바로 아래 지점(폰을 눕히면 가운데로 온다)
 const union = (bs) => {
   const x = Math.min(...bs.map((b) => b.x)), y = Math.min(...bs.map((b) => b.y));
   return { x, y, w: Math.max(...bs.map((b) => b.x + b.w)) - x, h: Math.max(...bs.map((b) => b.y + b.h)) - y };
 };
-const nearest = (v, list) => list.reduce((a, b) => (Math.abs(b - v) < Math.abs(a - v) ? b : a));
 const THIRDS = [1 / 3, 2 / 3], SPOTS = [1 / 3, 0.5, 2 / 3];
+// 가장 가까운 자리. 직전에 고른 자리를 우대해 목표가 왔다 갔다 하지 않게 한다.
+const pick = (v, list, before) => {
+  const cost = (a) => Math.abs(a - v) - (Math.abs(a - before) < 0.01 ? 0.1 : 0);
+  return list.reduce((a, b) => (cost(b) < cost(a) ? b : a));
+};
+const FIT = '노란 틀을 흰 틀에 겹치세요', LINE = '노란 선을 흰 선에 겹치세요';
 
-/** 급한 순서의 안내(tips)와 화면 표시용 점(subject→target)을 돌려준다.
- *  prev: 직전 안내 id. 같은 안내는 더 정확히 맞아야 사라져서 문구가 깜빡이지 않는다. */
-export function coach({ scene, objects = [], pose = null, elev = null, roll = null, sym = null, vfov = 60, skyDetail = 0, prev = null }) {
-  const tips = [];
-  const out = { subject: null, target: null, horizon: null, horizonTarget: null };
+/** 반환: guides(그릴 것들), tip(지금 할 일 하나: {id, guide, text}), ok, memo(다음 호출에 넘길 값) */
+export function coach({ scene, objects = [], pose = null, elev = null, roll = null, nadir = null, sym = null, vfov = 60, skyDetail = 0, prev = null, memo = {} }) {
+  const tips = [], guides = {}, next = {};
+  let note = '';
   const over = (id, err, tol) => Math.abs(err) > (prev === id ? tol * 0.6 : tol);
-  const add = (id, text, dir) => { tips.push({ id, text, dir }); };
+  const add = (id, guide, text) => { tips.push({ id, guide, text }); };
+  // 높이각 a인 가로선이 지금 화면 어디에 보이는지 (0=위, 1=아래)
+  const lineY = (a) => clamp(0.5 + Math.tan(rad(clamp(elev - a, -70, 70))) / (2 * Math.tan(rad(vfov / 2))), 0.04, 0.96);
 
-  const levelTip = (tol) => {
+  const level = (tol) => {
     if (roll === null || !over('level', roll, tol)) return;
-    const n = Math.max(1, Math.round(Math.abs(roll)));
-    add('level', `폰을 ${roll > 0 ? '왼쪽' : '오른쪽'}으로 ${n}° 기울이세요`, roll > 0 ? 'ccw' : 'cw');
+    guides.line ??= { now: 0.5, goal: 0.5 };
+    add('level', 'line', LINE);
   };
-  // 피사체가 목표 쪽으로 가려면 폰은 반대로 움직인다.
-  const place = (subject, target, tolX, tolY) => {
-    out.subject = subject; out.target = target;
-    const dx = target.x - subject.x, dy = target.y - subject.y;
-    const X = () => { if (over('panx', dx, tolX)) add('panx', `폰을 ${dx > 0 ? '왼쪽' : '오른쪽'}으로 향하세요`, dx > 0 ? 'left' : 'right'); };
-    const Y = () => { if (tolY && over('pany', dy, tolY)) add('pany', `폰을 살짝 ${dy > 0 ? '위' : '아래'}로 향하세요`, dy > 0 ? 'up' : 'down'); };
-    if (Math.abs(dx) >= Math.abs(dy)) { X(); Y(); } else { Y(); X(); }
+  const fit = (now, goal, tolX, tolY, tolSize = 0.12) => {
+    guides.frame = { now, goal };
+    const k = Math.log(goal.h / now.h), dx = goal.x + goal.w / 2 - now.x - now.w / 2, dy = goal.y + goal.h / 2 - now.y - now.h / 2;
+    if (over('size', k, tolSize)) add('size', 'frame', k > 0 ? '흰 틀에 꽉 차게 다가가세요' : '흰 틀에 들어오게 물러나세요');
+    if (over('move', dx, tolX) || over('move', dy, tolY)) add('move', 'frame', FIT);
   };
+  const at = (b, cx, cy, k = 1) => ({ x: cx - (b.w * k) / 2, y: cy - (b.h * k) / 2, w: b.w * k, h: b.h * k });
 
   ({ portrait, food, arch, land })[scene]();
-  return { ...out, tip: tips[0] || null, tips, ok: tips.length === 0 };
+  return { guides, note, tip: tips[0] || null, tips, ok: tips.length === 0, memo: next };
 
   function portrait() {
     const ps = people(objects);
-    if (!ps.length && !pose) return add('find', '인물을 화면에 담아 주세요', null);
+    if (!ps.length && !pose) return add('find', null, '인물을 화면에 담아 주세요');
     const big = ps.length ? Math.max(...ps.map(area)) : 0;
     const group = ps.filter((p) => area(p) > big * 0.3);
 
     if (group.length > 1 || !pose) {
-      const b = union(group), cx = b.x + b.w / 2, cy = b.y + b.h / 2;
-      if (b.w > 0.94) add('back', '한 걸음 뒤로 가서 모두 담으세요', 'back');
-      if (b.y < (prev === 'headroom' ? 0.035 : 0.015)) add('headroom', '머리 위 공간이 필요해요. 폰을 살짝 위로 향하세요', 'up');
-      levelTip(2.5);
-      place({ x: cx, y: cy }, { x: group.length > 1 ? 0.5 : nearest(cx, SPOTS), y: cy }, 0.08, 0);
-      if (b.y > 0.36) add('pany', '머리 위가 너무 비었어요. 폰을 살짝 아래로 향하세요', 'down');
-      return;
+      level(2.5);
+      const b = union(group), cx = b.x + b.w / 2;
+      const k = b.w > 0.94 ? 0.85 : 1, h = b.h * k;
+      const x = (next.x = group.length > 1 || k < 1 ? 0.5 : pick(cx, SPOTS, memo.x));
+      let y = b.y + b.h / 2;
+      if (b.y < 0.035) y = 0.08 + h / 2; else if (b.y > 0.36) y = 0.27 + h / 2;
+      return fit(b, at(b, x, y, k), 0.08, 0.05);
     }
 
     const mid = (i, j) => ({ x: (pose[i].x + pose[j].x) / 2, y: (pose[i].y + pose[j].y) / 2, v: Math.max(pose[i].v, pose[j].v) });
@@ -139,45 +150,39 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     const foot = Math.max(pose[29].y, pose[30].y, pose[31].y, pose[32].y);
     const face = Math.max(0.005, Math.abs(mouth.y - eye.y)); // 눈~입 거리
     const top = eye.y - 1.7 * face;
-    const full = seen(ankle), half = !full && seen(hip);
-    out.note = full ? '전신' : half ? '상반신' : '얼굴';
+    // 무릎까지 보이는데 발목만 잘렸으면 전신으로 보고 틀을 화면 안으로 줄여 준다.
+    const full = seen(ankle) || (seen(knee) && knee.y < 0.93), half = !full && seen(hip);
+    note = full ? '전신' : half ? '상반신' : '얼굴';
 
-    // 1) 잘림
-    if (full && foot > (prev === 'feet' ? 0.965 : 0.985)) {
-      if (top < 0.05) add('back', '몸이 꽉 찼어요. 한 걸음 뒤로 가세요', 'back');
-      else add('feet', '발끝이 잘려요. 폰을 살짝 아래로 향하세요', 'down');
-    } else if (!full && seen(knee) && knee.y < 0.93) add('feet', '발목에서 잘려요. 한 걸음 뒤로 가세요', 'back');
-    if ((full || half) && top < (prev === 'headroom' ? 0.03 : 0.01)) {
-      if (full && foot > 0.93) add('back', '몸이 꽉 찼어요. 한 걸음 뒤로 가세요', 'back');
-      else add('headroom', '머리 위 공간이 필요해요. 폰을 살짝 위로 향하세요', 'up');
+    // 카메라 높이: 기둥선이 벌어지거나 모이면 폰이 기울어진 것이다.
+    if (elev !== null && (full ? over('height', Math.min(0, elev), 12) : over('height', elev, 18))) {
+      guides.pillars = true;
+      add('height', 'pillars', full ? '폰을 허리 높이로 낮춰 선을 세우세요' : `폰을 눈높이로 ${elev > 0 ? '올려' : '낮춰'} 선을 세우세요`);
     }
-    // 2) 카메라 높이
-    if (elev !== null) {
-      if (full && over('height', Math.min(0, elev), 12)) add('height', '다리가 짧아 보여요. 폰을 허리 높이로 낮추고 세우세요', 'lower');
-      else if (!full && over('height', elev, 18)) {
-        if (elev > 0) add('height', '올려다보고 있어요. 폰을 눈높이로 올리세요', 'raise');
-        else add('height', '내려다보고 있어요. 폰을 눈높이로 낮추세요', 'lower');
-      }
-    }
-    // 3) 수평
-    levelTip(2.5);
-    // 4) 크기와 위치
-    const tall = foot - top;
-    if (full && tall < (prev === 'closer' ? 0.5 : 0.42)) add('closer', '인물이 작아요. 두 걸음 다가가세요', 'forward');
-    // 고개 돌림: 코가 두 귀 가운데에서 벗어난 정도. 바라보는 쪽을 비운다.
+    level(2.5);
+
+    // 바라보는 쪽을 비운다: 코가 두 귀 가운데에서 벗어난 정도
     const gaze = (pose[0].x - ear.x) / (2 * face);
-    const body = full || half ? { x: (shoulder.x + hip.x) / 2 } : eye;
-    let x = full || half ? nearest(body.x, SPOTS) : 0.5;
-    if (Math.abs(gaze) > 0.45) { x = gaze > 0 ? 1 / 3 : 2 / 3; out.note += ' · 시선 쪽 여백'; }
-    // 팔이나 몸이 화면 밖으로 잘릴 만큼은 옮기지 않는다.
-    if (group.length === 1) {
-      const b = group[0], lo = Math.min(0, 0.02 - b.x), hi = Math.max(0, 0.98 - b.x - b.w);
-      x = body.x + clamp(x - body.x, lo, hi);
-    }
+    const bx = full || half ? (shoulder.x + hip.x) / 2 : eye.x;
+    let x = full || half ? pick(bx, SPOTS, memo.x) : 0.5;
+    if (Math.abs(gaze) > (memo.gaze ? 0.3 : 0.45)) { x = gaze > 0 ? 1 / 3 : 2 / 3; next.gaze = true; note += ' · 시선 쪽 여백'; }
+    next.x = x;
+
     if (full) {
-      const y = tall > 0.92 ? 0.5 : clamp(0.54, tall / 2 + 0.04, 0.96 - tall / 2);
-      place({ x: body.x, y: (top + foot) / 2 }, { x, y }, 0.07, 0.07);
-    } else place({ x: body.x, y: eye.y }, { x, y: half ? 0.3 : 0.38 }, 0.07, 0.08);
+      const tall = foot - top, xs = pose.map((p) => p.x);
+      const now = { x: Math.min(...xs) - 0.02, y: top, w: 0, h: tall };
+      now.w = Math.max(...xs) + 0.02 - now.x;
+      const k = tall < 0.48 ? 0.6 / tall : tall > 0.92 ? 0.85 / tall : now.w > 1 ? 0.94 / now.w : 1;
+      const h = tall * k, w = now.w * k, off = (now.x + now.w / 2 - bx) * k;
+      // 팔이나 몸이 화면 밖으로 잘리지 않는 자리까지만 옮긴다.
+      const cx = w > 0.96 ? 0.5 : clamp(x + off, 0.02 + w / 2, 0.98 - w / 2);
+      return fit(now, at(now, cx, clamp(0.54, h / 2 + 0.04, 0.96 - h / 2), k), 0.07, 0.07);
+    }
+    // 상반신·얼굴은 머리와 어깨를 틀로 삼는다.
+    const wide = Math.max(Math.abs(pose[11].x - pose[12].x), face * 3), h = Math.max(shoulder.y - top, face * 3);
+    const now = { x: eye.x - wide / 2, y: top, w: wide, h };
+    const goal = { ...now, x: now.x + x - bx, y: Math.max(0.03, top + (half ? 0.3 : 0.38) - eye.y) };
+    fit(now, goal, 0.07, 0.07);
   }
 
   function food() {
@@ -187,59 +192,59 @@ export function coach({ scene, objects = [], pose = null, elev = null, roll = nu
     const big = list.length ? Math.max(...list.map(area)) : 0;
     const main = list.filter((o) => area(o) > big * 0.35);
     const isTall = main.some((o) => ['bottle', 'wine glass', 'cup', 'cake', 'vase', 'potted plant', 'sandwich'].includes(o.name));
-    const flat = elev !== null && elev < -62;
-    const again = prev === 'angle';
+    const flat = elev !== null && elev < (memo.flat ? -56 : -62);
+    next.flat = flat;
 
     if (elev !== null) {
       if (animals.length) {
-        if (elev < (again ? -18 : -28)) add('angle', '동물 눈높이까지 폰을 낮추세요', 'lower');
+        if (elev < (prev === 'angle' ? -18 : -28)) { guides.pillars = true; add('angle', 'pillars', '동물 눈높이로 낮춰 선을 세우세요'); }
       } else if (flat) {
-        if (elev > (again ? -84 : -80)) add('angle', '폰을 바닥과 나란히 눕혀 바로 위에서 찍으세요', 'down');
-      } else if (elev > (isTall ? 5 : -22) - (again ? 5 : 0)) {
-        if (isTall) add('angle', '폰을 살짝 아래로 향하세요', 'down');
-        else add('angle', '폰을 들어 45° 정도로 내려다보세요', 'raise');
+        if (nadir) {
+          guides.dot = nadir;
+          if (over('flat', Math.hypot(nadir.x, nadir.y), 0.13)) add('flat', 'dot', '노란 점을 흰 원에 넣으세요');
+        }
+      } else {
+        const goal = isTall ? -22 : -45;
+        if (over('angle', elev - goal, isTall ? 27 : 20)) { guides.line = { now: lineY(goal), goal: 0.5 }; add('angle', 'line', elev > goal ? '폰을 들고 내려다보며 두 선을 겹치세요' : LINE); }
       }
     }
-    if (!flat) levelTip(3);
+    if (!flat) level(3);
     if (!main.length) return;
-    const b = union(main), size = Math.max(b.w, b.h), c = { x: b.x + b.w / 2, y: b.y + b.h / 2 };
+    const b = union(main), size = Math.max(b.w, b.h), cx = b.x + b.w / 2;
     const cut = [b.x < 0.01, b.y < 0.01, b.x + b.w > 0.99, b.y + b.h > 0.99].filter(Boolean).length;
-    if (cut >= 3 && !animals.length) add('back', '꽉 찼어요. 조금 뒤로 물러나세요', 'back');
-    else if (size < (prev === 'closer' ? 0.48 : 0.4)) add('closer', '더 가까이 다가가세요', 'forward');
-    place(c, { x: size < 0.55 && !flat ? nearest(c.x, SPOTS) : 0.5, y: flat ? 0.5 : 0.54 }, 0.07, 0.09);
+    // 화면을 가득 채운 접사는 그대로 좋은 구도로 본다.
+    const k = size < 0.42 ? 0.6 / size : cut === 3 && !animals.length ? 0.85 : 1;
+    const x = (next.x = size * k < 0.55 && !flat ? pick(cx, SPOTS, memo.x) : 0.5);
+    fit(b, at(b, x, flat ? 0.5 : 0.54, k), 0.07, 0.09, 0.2);
   }
 
   function arch() {
-    levelTip(1.2);
-    if (elev !== null) {
-      const n = Math.round(Math.abs(elev));
-      if (elev > 25) add('upright', '너무 올려다봐요. 뒤로 물러나서 폰을 세우세요', 'back');
-      else if (over('upright', elev, 4)) add('upright', `기둥이 기울어 보여요. 폰을 ${elev > 0 ? '아래' : '위'}로 ${n}° 세우세요`, elev > 0 ? 'down' : 'up');
-    }
-    if (sym && sym.score > 0.55) {
-      out.note = '좌우 대칭';
-      place({ x: sym.axis, y: 0.5 }, { x: 0.5, y: 0.5 }, 0.025, 0);
+    if (roll !== null || elev !== null) guides.pillars = true;
+    if (elev !== null && elev > 25) add('upright', 'pillars', '뒤로 물러나 선을 똑바로 세우세요');
+    else if ((elev !== null && over('upright', elev, 4)) || (roll !== null && over('upright', roll, 1.2))) add('upright', 'pillars', '노란 선을 흰 선에 맞춰 세우세요');
+    if (sym && sym.score > (memo.sym ? 0.45 : 0.55)) {
+      next.sym = true; note = '좌우 대칭';
+      guides.axis = { now: sym.axis, goal: 0.5 };
+      if (over('axis', sym.axis - 0.5, 0.025)) add('axis', 'axis', '노란 축을 가운데 흰 선에 맞추세요');
     }
   }
 
   function land() {
-    levelTip(1.5);
-    // 지평선 위치는 렌즈 각도로 계산한다. 위를 보면 지평선은 사진 아래로 내려간다.
+    // 지평선은 렌즈 각도로 계산한다. 하늘이 밋밋하면 땅을, 볼거리가 있으면 하늘을 더 담는다.
     if (elev !== null && Math.abs(elev) < 28) {
-      const y = 0.5 + Math.tan(rad(elev)) / (2 * Math.tan(rad(vfov / 2)));
-      // 하늘이 밋밋하면 땅을, 볼거리가 있으면 하늘을 더 담는다.
-      const t = y > 0.42 && y < 0.58 ? (skyDetail > 0.5 ? 2 / 3 : 1 / 3) : nearest(y, THIRDS);
-      out.horizon = y; out.horizonTarget = t;
-      if (over('horizon', t - y, 0.07)) {
-        if (t > y) add('horizon', '하늘을 더 담아요. 폰을 살짝 위로 향하세요', 'up');
-        else add('horizon', '땅을 더 담아요. 폰을 살짝 아래로 향하세요', 'down');
-      }
-    }
+      const now = lineY(0);
+      const goal = memo.line && Math.abs(now - memo.line) < 0.3 ? memo.line
+        : now > 0.42 && now < 0.58 ? (skyDetail > 0.5 ? 2 / 3 : 1 / 3) : pick(now, THIRDS);
+      next.line = goal;
+      guides.line = { now, goal };
+      if (over('line', goal - now, 0.06) || (roll !== null && over('line', roll, 1.5))) add('line', 'line', LINE);
+    } else level(1.5);
     const subj = [...people(objects), ...objects.filter((o) => ANIMAL_OBJ.has(o.name) || o.name === 'boat')]
       .filter((o) => area(o) > 0.004).sort((a, b) => area(b) - area(a))[0];
     if (subj) {
-      const c = { x: subj.x + subj.w / 2, y: subj.y + subj.h / 2 };
-      place(c, { x: nearest(c.x, THIRDS), y: c.y }, 0.07, 0);
+      const x = (next.x = pick(subj.x + subj.w / 2, THIRDS, memo.x));
+      const now = { x: subj.x, y: subj.y, w: subj.w, h: subj.h };
+      fit(now, at(now, x, subj.y + subj.h / 2), 0.06, 1);
     }
   }
 }

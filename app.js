@@ -4,19 +4,11 @@ const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const $ = (id) => document.getElementById(id);
 const video = $('video'), over = $('over'), view = $('view'), stage = $('stage'), hud = $('hud');
 
-const ARROWS = {
-  left: 'M20 12H4M10 6l-6 6 6 6', right: 'M4 12h16M14 6l6 6-6 6',
-  up: 'M12 20V4M6 10l6-6 6 6', down: 'M12 4v16M6 14l6 6 6-6',
-  raise: 'M12 20V8M6 14l6-6 6 6M5 4h14', lower: 'M12 4v12M6 10l6 6 6-6M5 20h14',
-  ccw: 'M4 4v6h6M4.5 10a8 8 0 1 1-.4 5', cw: 'M20 4v6h-6M19.5 10a8 8 0 1 0 .4 5',
-  forward: 'M4 4l6 6M10 5v5H5M20 20l-6-6M14 19v-5h5', back: 'M10 10L4 4M4 9V4h5M14 14l6 6M20 15v5h-5',
-};
-
 const state = {
   mode: 'auto', scene: 'land', candidate: null, since: 0,
-  att: { elev: null, roll: null }, quarter: 0,
+  att: { elev: null, roll: null, nadir: null }, quarter: 0,
   objects: [], labels: [], pose: null, sym: null, vertical: 0, skyDetail: 0,
-  tip: null, tipAt: 0, okSince: 0, result: null, running: false,
+  tip: null, tipAt: 0, memo: {}, okSince: 0, result: null, running: false,
 };
 const ai = { pose: null, objects: null, scene: null };
 let stream = null, photo = null;
@@ -85,7 +77,7 @@ function onOrientation(e) {
   const a = attitude(e.beta, e.gamma, globalThis.orientation ?? screen.orientation?.angle ?? 0);
   const s = state.att, k = 0.25;
   const mix = (from, to) => (from === null || to === null || Math.abs(to - from) > 90 ? to : from + (to - from) * k);
-  state.att = { elev: mix(s.elev, a.elev), roll: mix(s.roll, a.roll) };
+  state.att = { elev: mix(s.elev, a.elev), roll: mix(s.roll, a.roll), nadir: a.nadir };
   // 화면 회전을 잠근 채 가로로 들어도 안내와 사진이 똑바로 서게 한다.
   const r = state.att.roll;
   if (r !== null) {
@@ -98,6 +90,14 @@ const residualRoll = () => {
   const r = state.att.roll;
   return r === null ? null : ((r - state.quarter * 90 + 540) % 360) - 180;
 };
+
+// 바로 아래 지점을 화면 비율 좌표(가운데 0,0)로 바꾼다.
+function nadirOnScreen(tall) {
+  const n = state.att.nadir;
+  if (!n) return null;
+  const a = (state.quarter * Math.PI) / 2, t = (d) => 2 * Math.tan((d * Math.PI) / 360);
+  return { x: (n.x * Math.cos(a) - n.y * Math.sin(a)) / t(tall ? 51 : 65), y: (n.x * Math.sin(a) + n.y * Math.cos(a)) / t(tall ? 65 : 51) };
+}
 
 // ---------- 화면 배치: 보이는 그대로 찍히도록 영상 전체를 보여 준다 ----------
 function layout() {
@@ -138,13 +138,14 @@ function analyze(now) {
   const ts = (lastTs = Math.max(lastTs + 1, Math.round(now)));
   const scene = currentScene();
 
-  if (ai.objects && now - last.objects > 400) {
+  if (ai.objects && now - last.objects > (scene === 'portrait' ? 500 : 110)) {
     last.objects = now;
     state.objects = ai.objects.detectForVideo(cv, ts).detections.map(({ boundingBox: b, categories: [c] }) => {
       const x0 = Math.max(0, b.originX / W), y0 = Math.max(0, b.originY / H);
       return { name: c.categoryName, score: c.score, x: x0, y: y0, w: Math.min(1, (b.originX + b.width) / W) - x0, h: Math.min(1, (b.originY + b.height) / H) - y0 };
     });
-  } else if (ai.scene && state.mode === 'auto' && now - last.scene > 1000) {
+  }
+  if (ai.scene && state.mode === 'auto' && now - last.scene > 1000) {
     last.scene = now;
     state.labels = (ai.scene.classifyForVideo(cv, ts).classifications[0]?.categories ?? []).map((c) => ({ name: c.categoryName, score: c.score }));
   } else if (ai.pose && scene === 'portrait') {
@@ -191,12 +192,13 @@ function guide(now) {
   const scene = currentScene(), tall = work.canvas.height >= work.canvas.width;
   const r = coach({
     scene, objects: state.objects, pose: state.pose, sym: state.sym, skyDetail: state.skyDetail,
-    elev: state.att.elev, roll: residualRoll(), vfov: tall ? 65 : 51, prev: state.tip?.id,
+    elev: state.att.elev, roll: residualRoll(), nadir: nadirOnScreen(tall), vfov: tall ? 65 : 51, prev: state.tip?.id, memo: state.memo,
   });
-  // 안내는 최소 0.8초 유지, 초록불은 0.3초 이상 맞아야 켠다.
-  const same = r.tip?.id === state.tip?.id && r.tip?.dir === state.tip?.dir;
+  state.memo = r.memo;
+  // 안내는 최소 0.5초 유지, 초록불은 0.3초 이상 맞아야 켠다.
+  const same = r.tip?.id === state.tip?.id;
   if (same) state.tip = r.tip;
-  else if (now - state.tipAt > 800) { state.tip = r.tip; state.tipAt = now; }
+  else if (now - state.tipAt > 500) { state.tip = r.tip; state.tipAt = now; }
   if (!r.ok) state.okSince = 0; else if (!state.okSince) state.okSince = now;
   // AI나 센서 없이는 "좋다"고 단정하지 않는다.
   const known = ai.scene && state.att.elev !== null;
@@ -206,21 +208,21 @@ function guide(now) {
   const tip = state.tip;
   $('tip').hidden = !tip && !ok;
   $('tip').className = ok ? 'ok' : '';
-  const text = ok ? '좋아요! 지금 찍으세요' : tip?.text ?? '';
+  const text = ok ? '지금 찍으세요' : tip?.text ?? '';
   if ($('tipText').textContent !== text) $('tipText').textContent = text;
-  document.querySelector('#tip svg').style.display = !ok && tip?.dir ? '' : 'none';
-  if (tip?.dir) $('arrow').setAttribute('d', ARROWS[tip.dir]);
   $('note').hidden = !r.note; $('note').textContent = r.note ?? '';
   view.classList.toggle('ok', ok); $('shot').classList.toggle('ok', ok);
   for (const b of $('scenes').children) b.classList.toggle('found', state.mode === 'auto' && Boolean(ai.scene) && b.dataset.s === scene);
 }
 
-// ---------- 격자·목표점 그리기 ----------
-const smooth = { s: null, t: null };
-function ease(key, p) {
-  const o = smooth[key];
-  smooth[key] = p && o ? { x: o.x + (p.x - o.x) * 0.2, y: o.y + (p.y - o.y) * 0.2 } : p;
-  return smooth[key];
+// ---------- 지시선 그리기: 흰색=맞출 자리, 노란색=지금, 초록색=맞음 ----------
+const NOW = '#ffd60a', GOAL = '#ffffff', OK = '#4ade80';
+let eased = {};
+// 목표·현재 값을 부드럽게 따라가게 해 선이 튀지 않게 한다.
+function ease(key, v) {
+  const o = eased[key];
+  if (typeof v === 'number') return (eased[key] = o === undefined ? v : o + (v - o) * 0.22);
+  return (eased[key] = Object.fromEntries(Object.entries(v).map(([k, n]) => [k, o ? o[k] + (n - o[k]) * 0.22 : n])));
 }
 function draw() {
   requestAnimationFrame(draw);
@@ -232,32 +234,77 @@ function draw() {
   c.translate(over.width / 2, over.height / 2);
   c.rotate((-state.quarter * Math.PI) / 2);
   c.translate(-W / 2, -H / 2);
-  const line = (x1, y1, x2, y2) => { c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke(); };
-
-  c.strokeStyle = 'rgba(255,255,255,.35)'; c.lineWidth = u * 0.25;
-  for (const f of [1 / 3, 2 / 3]) { line(W * f, 0, W * f, H); line(0, H * f, W, H * f); }
-
   const r = state.result;
   if (!r) return;
-  if (r.horizonTarget) {
-    c.setLineDash([u * 2, u * 2]); c.lineWidth = u * 0.5; c.strokeStyle = r.ok ? '#4ade80' : '#ffd60a';
-    line(0, H * r.horizonTarget, W, H * r.horizonTarget); c.setLineDash([]);
+  const g = r.guides, active = state.tip?.guide, roll = residualRoll() ?? 0;
+  c.lineCap = 'round'; c.lineJoin = 'round';
+  c.shadowColor = 'rgba(0,0,0,.6)'; c.shadowBlur = u;
+  for (const k of Object.keys(eased)) if (!g[k.split('.')[0]]) delete eased[k];
+
+  // 지금 맞출 것만 또렷하게, 나머지는 흐리게
+  const pen = (guide, color, width, dash = []) => {
+    const done = r.ok || (r.tips.every((t) => t.guide !== guide));
+    c.globalAlpha = r.ok || active === guide ? 1 : active ? 0.35 : 0.8;
+    c.strokeStyle = c.fillStyle = done ? OK : color; c.lineWidth = u * width; c.setLineDash(dash.map((d) => d * u));
+  };
+  const line = (x1, y1, x2, y2) => { c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke(); };
+  const tilted = (y, fn) => { c.save(); c.translate(W / 2, y); c.rotate((-roll * Math.PI) / 180); fn(); c.restore(); };
+  const corners = ({ x, y, w, h }) => {
+    const l = Math.min(w * W, h * H) * 0.22;
+    for (const [cx, cy, sx, sy] of [[x, y, 1, 1], [x + w, y, -1, 1], [x + w, y + h, -1, -1], [x, y + h, 1, -1]]) {
+      c.beginPath(); c.moveTo(cx * W + sx * l, cy * H); c.lineTo(cx * W, cy * H); c.lineTo(cx * W, cy * H + sy * l); c.stroke();
+    }
+  };
+  const arrow = (x1, y1, x2, y2) => {
+    const d = Math.hypot(x2 - x1, y2 - y1);
+    if (d < u * 6) return;
+    const a = Math.atan2(y2 - y1, x2 - x1);
+    line(x1, y1, x2, y2);
+    c.setLineDash([]);
+    for (const s of [2.6, -2.6]) line(x2, y2, x2 + Math.cos(a + s) * u * 4, y2 + Math.sin(a + s) * u * 4);
+  };
+
+  if (g.line) {
+    const now = ease('line.now', g.line.now) * H, goal = ease('line.goal', g.line.goal) * H;
+    pen('line', GOAL, 0.7); line(0, goal, W, goal);
+    pen('line', NOW, 0.9, [4, 2.5]); tilted(now, () => line(-W, 0, W, 0));
+    if (active === 'line') { pen('line', NOW, 0.9); arrow(W / 2, now, W / 2, goal); }
   }
-  // 수평계: 짧은 선이 실제 수평을 가리킨다.
-  const roll = residualRoll();
-  if (roll !== null) {
-    c.save(); c.translate(W / 2, H / 2);
-    c.lineWidth = u * 0.5; c.strokeStyle = 'rgba(255,255,255,.6)';
-    line(-u * 17, 0, -u * 12, 0); line(u * 12, 0, u * 17, 0);
-    c.rotate((-roll * Math.PI) / 180);
-    c.strokeStyle = Math.abs(roll) < 1.5 ? '#4ade80' : '#ffd60a';
-    line(-u * 11, 0, u * 11, 0); c.restore();
+  if (g.pillars) {
+    pen('pillars', GOAL, 0.6); for (const f of [0.22, 0.78]) line(W * f, 0, W * f, H);
+    // 실제 기둥이 모이는 모양. 작은 기울기도 보이게 2.5배로 과장한다.
+    const e = Math.max(-60, Math.min(60, ease('pillars.elev', state.att.elev ?? 0) * 2.5)) * Math.PI / 180;
+    pen('pillars', NOW, 0.9, [4, 2.5]);
+    tilted(H / 2, () => {
+      const half = H * 0.6, bend = (Math.tan(e) * half * 1.2) / H;
+      for (const s of [-1, 1]) {
+        const x = s * 0.28 * W, at = (y) => x * Math.max(0.05, 1 + bend * (y / half));
+        line(at(-half), -half, at(half), half);
+      }
+    });
   }
-  const s = ease('s', r.subject), t = ease('t', r.target);
-  if (s && t) {
-    c.lineWidth = u * 0.9; c.strokeStyle = r.ok ? '#4ade80' : '#ffd60a'; c.fillStyle = c.strokeStyle;
-    c.beginPath(); c.arc(t.x * W, t.y * H, u * 5, 0, 7); c.stroke();
-    c.beginPath(); c.arc(s.x * W, s.y * H, u * 2, 0, 7); c.fill();
+  if (g.axis) {
+    const x = ease('axis.now', g.axis.now) * W;
+    pen('axis', GOAL, 0.7); line(W / 2, 0, W / 2, H);
+    pen('axis', NOW, 0.9, [4, 2.5]); line(x, 0, x, H);
+    if (active === 'axis') { pen('axis', NOW, 0.9); arrow(x, H / 2, W / 2, H / 2); }
+  }
+  if (g.dot) {
+    const p = ease('dot', g.dot), m = 0.44;
+    const x = W / 2 + Math.max(-m, Math.min(m, p.x)) * W, y = H / 2 + Math.max(-m, Math.min(m, p.y)) * H;
+    pen('dot', GOAL, 0.8); c.beginPath(); c.arc(W / 2, H / 2, u * 9, 0, 7); c.stroke();
+    if (active === 'dot') { pen('dot', NOW, 0.7, [3, 2]); arrow(x, y, W / 2, H / 2); }
+    pen('dot', NOW, 0.9); c.beginPath(); c.arc(x, y, u * 3.5, 0, 7); c.fill();
+  }
+  if (g.frame) {
+    const now = ease('frame.now', g.frame.now), goal = ease('frame.goal', g.frame.goal);
+    const cx = (b) => (b.x + b.w / 2) * W, cy = (b) => (b.y + b.h / 2) * H;
+    // 자리: 화면 끝까지 뻗은 중심선 + 흰 틀
+    pen('frame', GOAL, 0.35, [1.5, 2]); line(cx(goal), 0, cx(goal), H);
+    pen('frame', GOAL, 0.9); c.beginPath(); c.rect(goal.x * W, goal.y * H, goal.w * W, goal.h * H); c.stroke();
+    pen('frame', NOW, 1.2); corners(now);
+    c.beginPath(); c.arc(cx(now), cy(now), u * 1.4, 0, 7); c.fill();
+    if (active === 'frame') { pen('frame', NOW, 0.9, [3, 2]); arrow(cx(now), cy(now), cx(goal), cy(goal)); }
   }
 }
 
@@ -311,7 +358,7 @@ $('save').onclick = async () => {
 $('scenes').onclick = (e) => {
   const b = e.target.closest('button');
   if (!b) return;
-  state.mode = b.dataset.s; state.tip = null; state.tipAt = 0;
+  state.mode = b.dataset.s; state.memo = {}; state.tip = null; state.tipAt = 0;
   for (const x of $('scenes').children) x.setAttribute('aria-pressed', x === b);
 };
 
